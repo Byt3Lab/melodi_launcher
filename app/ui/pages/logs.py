@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (
 )
 from qasync import asyncSlot
 from app.i18n import t
+from app.system.docker_manager import DockerManager
 from app.system.systemd_manager import SystemdManager
 from app.ui.app_context import AppContext
 from app.ui.widgets.log_view import LogView
@@ -80,6 +81,14 @@ class LogsPage(QWidget):
         else:
             self.source_combo.addItem(t("logs.source_service", name="postgresql"), userData="postgresql")
 
+        redis_list = self.ctx.instance_manager.get_redis_instances(self.ctx.current_server_id)
+        if redis_list:
+            for rd in redis_list:
+                label = f"{rd['name']} (:{rd.get('port', 6379)})"
+                self.source_combo.addItem(t("logs.source_service", name=label), userData=rd["service_name"])
+        else:
+            self.source_combo.addItem(t("logs.source_service", name="redis-server"), userData="redis-server")
+
         for i in range(self.source_combo.count()):
             if self.source_combo.itemData(i) == prev:
                 self.source_combo.setCurrentIndex(i)
@@ -122,8 +131,12 @@ class LogsPage(QWidget):
         self.journal_view.append_line(t("logs.loading", service=svc))
         try:
             inst = self.ctx.instance_manager.get_by_service_name(self.ctx.current_server_id, svc)
-            log_path = os.path.join(inst["install_dir"], "melodi.log") if inst and inst.get("install_dir") else None
-            lines = await SystemdManager.get_logs(self.ctx.executor, svc, lines=100, log_path=log_path)
+            if inst and inst.get("deployment_mode") == "docker":
+                cname = inst.get("container_name", svc)
+                lines = await DockerManager.get_container_logs(self.ctx.executor, cname, lines=100)
+            else:
+                log_path = os.path.join(inst["install_dir"], "melodi.log") if inst and inst.get("install_dir") else None
+                lines = await SystemdManager.get_logs(self.ctx.executor, svc, lines=100, log_path=log_path)
             for line in lines:
                 self.journal_view.append_line(line)
         except Exception as exc:

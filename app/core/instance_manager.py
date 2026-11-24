@@ -1,6 +1,6 @@
 """
-InstanceManager: Gestion des installations multiples (MELODI ERP et PostgreSQL) par serveur,
-avec ports dédiés, dossiers isolés et services système associés.
+InstanceManager: Gestion des installations multiples (MELODI ERP, PostgreSQL et Redis) par serveur,
+avec ports dédiés, dossiers isolés, services système ou conteneurs Docker associés.
 """
 
 import json
@@ -27,6 +27,13 @@ def slugify_pg_service_name(port: int, name: str = "") -> str:
     if int(port) == 5432 and (not name or name.strip().lower() in ("postgresql", "postgresql 5432")):
         return "postgresql"
     return f"postgresql-{int(port)}"
+
+
+def slugify_redis_service_name(port: int, name: str = "") -> str:
+    """Génère un identifiant de service Redis ('redis-server' pour 6379, 'redis-<port>' sinon)."""
+    if int(port) == 6379 and (not name or name.strip().lower() in ("redis", "redis-server", "redis 6379")):
+        return "redis-server"
+    return f"redis-{int(port)}"
 
 
 def win_task_name_for_service(service_name: str) -> str:
@@ -71,7 +78,7 @@ class InstanceManager:
             return False
 
     def get_instances(self, server_id: str, kind: str = "melodi") -> List[Dict[str, Any]]:
-        """Retourne les installations enregistrées sur un serveur pour le type donné ('melodi' ou 'postgresql')."""
+        """Retourne les installations enregistrées sur un serveur pour le type donné ('melodi', 'postgresql' ou 'redis')."""
         items = [
             i for i in self._instances.values()
             if i.get("server_id") == server_id and i.get("kind", "melodi") == kind
@@ -81,6 +88,10 @@ class InstanceManager:
     def get_pg_instances(self, server_id: str) -> List[Dict[str, Any]]:
         """Retourne les instances PostgreSQL enregistrées pour un serveur."""
         return self.get_instances(server_id, kind="postgresql")
+
+    def get_redis_instances(self, server_id: str) -> List[Dict[str, Any]]:
+        """Retourne les instances Redis enregistrées pour un serveur."""
+        return self.get_instances(server_id, kind="redis")
 
     def get_by_service_name(self, server_id: str, service_name: str) -> Optional[Dict[str, Any]]:
         for inst in self._instances.values():
@@ -129,12 +140,19 @@ class InstanceManager:
         kind: str = "melodi",
         pg_port: Optional[int] = None,
         pg_service_name: Optional[str] = None,
+        redis_port: Optional[int] = None,
+        redis_service_name: Optional[str] = None,
+        deployment_mode: str = "native",
+        container_name: Optional[str] = None,
+        docker_compose_file: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Ajoute ou met à jour une installation (MELODI ERP ou PostgreSQL) sur le serveur donné."""
+        """Ajoute ou met à jour une installation (MELODI ERP, PostgreSQL ou Redis) sur le serveur donné."""
         if kind == "postgresql":
-            svc = service_name or slugify_pg_service_name(port, name)
+            svc = service_name or (container_name if deployment_mode == "docker" else None) or slugify_pg_service_name(port, name)
+        elif kind == "redis":
+            svc = service_name or (container_name if deployment_mode == "docker" else None) or slugify_redis_service_name(port, name)
         else:
-            svc = service_name or slugify_service_name(name)
+            svc = service_name or (container_name if deployment_mode == "docker" else None) or slugify_service_name(name)
         port = int(port)
 
         if self.is_port_used(server_id, port, exclude_service_name=svc, kind=kind):
@@ -146,20 +164,31 @@ class InstanceManager:
                 existing_id = iid
                 break
 
-        iid = existing_id or f"{'pg' if kind == 'postgresql' else 'inst'}_{os.urandom(3).hex()}"
+        prefix_map = {"postgresql": "pg", "redis": "redis"}
+        prefix = prefix_map.get(kind, "inst")
+        default_name_map = {"postgresql": "PostgreSQL", "redis": "Redis"}
+        iid = existing_id or f"{prefix}_{os.urandom(3).hex()}"
         record = {
             "id": iid,
             "kind": kind,
             "server_id": server_id,
-            "name": name.strip() or ("PostgreSQL" if kind == "postgresql" else "MELODI ERP"),
+            "name": name.strip() or default_name_map.get(kind, "MELODI ERP"),
             "service_name": svc,
             "port": port,
             "install_dir": install_dir,
+            "deployment_mode": deployment_mode or "native",
             "is_default": False,
         }
+        if deployment_mode == "docker":
+            record["container_name"] = container_name or svc
+            if docker_compose_file:
+                record["docker_compose_file"] = docker_compose_file
         if kind == "melodi" and pg_port is not None:
             record["pg_port"] = int(pg_port)
             record["pg_service_name"] = pg_service_name or slugify_pg_service_name(pg_port)
+        if kind == "melodi" and redis_port is not None:
+            record["redis_port"] = int(redis_port)
+            record["redis_service_name"] = redis_service_name or slugify_redis_service_name(redis_port)
 
         self._instances[iid] = record
         self.save()

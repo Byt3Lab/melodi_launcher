@@ -9,6 +9,8 @@ from app.remote.executor import Executor
 WINDOWS_WINGET_MAP = {
     "postgresql": "PostgreSQL.PostgreSQL",
     "postgresql postgresql-contrib": "PostgreSQL.PostgreSQL",
+    "redis-server": "Memurai.MemuraiDeveloper",
+    "redis": "Memurai.MemuraiDeveloper",
     "python3": "Python.Python.3.12",
     "git": "Git.Git",
 }
@@ -27,6 +29,14 @@ class PackageManager:
                     return True
                 code_p, _, _ = await executor.run("where psql")
                 return code_p == 0
+            if "redis" in package_name.lower():
+                code, stdout, _ = await executor.run(
+                    'powershell -NoProfile -Command "(Get-Service -Name \'*redis*\',\'Memurai*\' -ErrorAction SilentlyContinue).Count"'
+                )
+                if code == 0 and stdout.strip().isdigit() and int(stdout.strip()) > 0:
+                    return True
+                code_r, _, _ = await executor.run("where redis-server")
+                return code_r == 0
             if "python" in package_name.lower():
                 code, _, _ = await executor.run("where python")
                 return code == 0

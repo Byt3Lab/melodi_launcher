@@ -31,6 +31,7 @@ Environment="PYTHONDONTWRITEBYTECODE=1"
 Environment="PORT={port}"
 Environment="MELODI_PORT={port}"
 Environment="PGPORT={pg_port}"
+Environment="REDIS_PORT={redis_port}"
 ExecStart={python_bin} -m scripts.start --plateform {plateform} --env {env} --port {port} --service_name {service_name} --host {host}
 Restart=always
 RestartSec=5
@@ -49,12 +50,14 @@ def _build_windows_bat_command(
     port: int,
     service_name: str,
     pg_port: Optional[int] = None,
+    redis_port: Optional[int] = None,
     plateform: str = "windows",
     env: str = "prod",
     host: str = "0.0.0.0",
 ) -> str:
     """Construit la commande PowerShell générant le script de démarrage Windows."""
     pg_env = f"\nset PGPORT={pg_port}" if pg_port is not None else ""
+    redis_env = f"\nset REDIS_PORT={redis_port}" if redis_port is not None else ""
     start_args = (
         f"-m scripts.start --plateform {plateform} --env {env} "
         f"--port {port} --service_name {service_name} --host {host}"
@@ -63,7 +66,7 @@ def _build_windows_bat_command(
         f'powershell -NoProfile -Command "'
         f"$content = @'\n@echo off\ncd /d \"{app_dir}\"\n"
         f"set PYTHONUNBUFFERED=1\nset PYTHONDONTWRITEBYTECODE=1\n"
-        f"set PORT={port}\nset MELODI_PORT={port}{pg_env}\n"
+        f"set PORT={port}\nset MELODI_PORT={port}{pg_env}{redis_env}\n"
         f'"{python_exe}" {start_args} >> "{app_dir}\\melodi.log" 2>&1\n\'@; '
         f"Set-Content -Path '{bat_path}' -Value $content -Encoding ASCII\""
     )
@@ -427,6 +430,8 @@ class MelodiInstaller(BaseInstaller):
                 bat_path=bat_path,
                 port=port,
                 service_name=service_name,
+                pg_port=kwargs.get("pg_port"),
+                redis_port=kwargs.get("redis_port"),
             )
             await executor.run(bat_ps, on_output=task.append_log)
 
@@ -510,6 +515,7 @@ class MelodiInstaller(BaseInstaller):
             task.update(85, t("installer.melodi.configuring_systemd"))
             pg_service_name = kwargs.get("pg_service_name") or "postgresql"
             pg_port = int(kwargs.get("pg_port") or 5432)
+            redis_port = int(kwargs.get("redis_port") or 6379)
             ok, err = await MelodiInstaller.create_service(
                 executor,
                 service_name=service_name,
@@ -518,6 +524,7 @@ class MelodiInstaller(BaseInstaller):
                 use_venv=setup_venv,
                 pg_service_name=pg_service_name,
                 pg_port=pg_port,
+                redis_port=redis_port,
                 on_output=task.append_log,
             )
             if not ok:
@@ -539,6 +546,7 @@ class MelodiInstaller(BaseInstaller):
         use_venv: Optional[bool] = None,
         pg_service_name: str = "postgresql",
         pg_port: int = 5432,
+        redis_port: int = 6379,
         plateform: Optional[str] = None,
         env: str = "prod",
         host: str = "0.0.0.0",
@@ -559,6 +567,7 @@ class MelodiInstaller(BaseInstaller):
                 port=port,
                 service_name=service_name,
                 pg_port=pg_port,
+                redis_port=redis_port,
                 plateform=plateform or "windows",
                 env=env,
                 host=host,
@@ -584,6 +593,7 @@ class MelodiInstaller(BaseInstaller):
             app_dir=app_dir,
             port=port,
             pg_port=pg_port,
+            redis_port=redis_port,
             python_bin=python_bin,
             plateform=plateform or "linux",
             env=env,

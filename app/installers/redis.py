@@ -1,7 +1,11 @@
 """
 RedisInstaller: Automated installer for Redis In-Memory Data Store.
+Supports standard system Redis (port 6379) and isolated multi-port Redis instances.
 """
 
+import base64
+import shlex
+from app.core.instance_manager import slugify_redis_service_name
 from app.i18n import t
 from app.installers.base import BaseInstaller
 from app.remote.executor import Executor
@@ -9,30 +13,175 @@ from app.core.task_manager import TaskProgress
 from app.system.package_manager import PackageManager
 from app.system.systemd_manager import SystemdManager
 
+REDIS_CONF_TEMPLATE = """bind 127.0.0.1 ::1
+port {port}
+dir {data_dir}
+appendonly yes
+daemonize no
+supervised no
+"""
+
+REDIS_SYSTEMD_UNIT_TEMPLATE = """[Unit]
+Description=Redis Isolated Instance ({service_name} on port {port})
+After=network.target
+
+[Service]
+Type=simple
+User=redis
+Group=redis
+ExecStart={redis_bin} {conf_path}
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+"""
+
 
 class RedisInstaller(BaseInstaller):
     def __init__(self):
         super().__init__(name="redis", display_name="Redis In-Memory Data Store")
 
     async def install(self, executor: Executor, task: TaskProgress, **kwargs):
-        await self._install_native(executor, task)
+        port = int(kwargs.get("port") or 6379)
+        service_name = kwargs.get("service_name") or slugify_redis_service_name(port)
+        data_dir = kwargs.get("data_dir")
+        redis_password = (kwargs.get("redis_password") or "").strip() or None
+        if await executor.is_windows():
+            await self._install_windows(
+                executor, task, port=port, service_name=service_name,
+                data_dir=data_dir, redis_password=redis_password,
+            )
+        else:
+            await self._install_native(
+                executor, task, port=port, service_name=service_name,
+                data_dir=data_dir, redis_password=redis_password,
+            )
 
-    async def _install_native(self, executor: Executor, task: TaskProgress):
+    async def _install_native(
+        self,
+        executor: Executor,
+        task: TaskProgress,
+        port: int = 6379,
+        service_name: str = "redis-server",
+        data_dir: str | None = None,
+        redis_password: str | None = None,
+    ):
         task.update(10, t("installer.redis.checking"))
-        if await PackageManager.is_installed(executor, "redis-server"):
-            task.complete(t("installer.redis.already"))
+        if not await PackageManager.is_installed(executor, "redis-server"):
+            task.update(25, t("installer.redis.installing"))
+            res = await PackageManager.install(executor, "redis-server", on_output=task.append_log)
+            if not res["success"]:
+                task.fail(t("installer.redis.apt_failed", error=res.get("stderr", "")))
+                return
+
+        if port == 6379 and service_name == "redis-server":
+            if redis_password:
+                task.update(55, t("installer.redis.configuring_auth"))
+                clean_pwd = redis_password.replace("\r", "").replace("\n", "")
+                line = f"requirepass {clean_pwd}\n"
+                b64 = base64.b64encode(line.encode("utf-8")).decode("ascii")
+                auth_cmd = (
+                    "if [ -f /etc/redis/redis.conf ]; then "
+                    "sed -i '/^[# ]*requirepass /d' /etc/redis/redis.conf && "
+                    f"printf '%s' {shlex.quote(b64)} | base64 -d >> /etc/redis/redis.conf && "
+                    "chmod 640 /etc/redis/redis.conf; fi"
+                )
+                code_a, _, err_a = await executor.run_sudo(auth_cmd, on_output=task.append_log)
+                if code_a != 0:
+                    task.fail(t("installer.redis.auth_failed", error=err_a.strip()))
+                    return
+                task.update(75, t("installer.redis.starting"))
+                start_res = await SystemdManager.restart(executor, "redis-server", on_output=task.append_log)
+            else:
+                task.update(75, t("installer.redis.starting"))
+                start_res = await SystemdManager.start(executor, "redis-server", on_output=task.append_log)
+            if not start_res["success"]:
+                task.fail(start_res["message"])
+                return
+            task.complete(t("installer.redis.done"))
             return
 
-        task.update(35, t("installer.redis.installing"))
-        res = await PackageManager.install(executor, "redis-server", on_output=task.append_log)
-        if not res["success"]:
-            task.fail(t("installer.redis.apt_failed", error=res.get("stderr", "")))
+        # Instance Redis isolée sur un port dédié
+        target_data = data_dir or f"/var/lib/redis/melodi-{port}"
+        conf_path = f"/etc/redis/{service_name}.conf"
+        code_bin, out_bin, _ = await executor.run("which redis-server")
+        redis_bin = out_bin.strip() if code_bin == 0 and out_bin.strip() else "/usr/bin/redis-server"
+
+        task.update(55, t("installer.redis.init_isolated", path=target_data, port=port))
+        conf_content = REDIS_CONF_TEMPLATE.format(port=port, data_dir=target_data)
+        if redis_password:
+            clean_pwd = redis_password.replace("\r", "").replace("\n", "")
+            conf_content += f"requirepass {clean_pwd}\n"
+        b64_conf = base64.b64encode(conf_content.encode("utf-8")).decode("ascii")
+        init_cmd = (
+            f"mkdir -p {shlex.quote(target_data)} /etc/redis && "
+            f"(id -u redis >/dev/null 2>&1 && chown -R redis:redis {shlex.quote(target_data)} || true) && "
+            f"printf '%s' {shlex.quote(b64_conf)} | base64 -d | tee {shlex.quote(conf_path)} > /dev/null && "
+            f"chmod 640 {shlex.quote(conf_path)}"
+        )
+        code, _, stderr = await executor.run_sudo(init_cmd, on_output=task.append_log)
+        if code != 0:
+            task.fail(t("installer.redis.init_failed", port=port, error=stderr.strip()))
             return
 
         task.update(75, t("installer.redis.starting"))
-        start_res = await SystemdManager.start(executor, "redis-server", on_output=task.append_log)
-        if not start_res["success"]:
-            task.fail(start_res["message"])
+        unit_content = REDIS_SYSTEMD_UNIT_TEMPLATE.format(
+            service_name=service_name,
+            port=port,
+            redis_bin=redis_bin,
+            conf_path=conf_path,
+        )
+        escaped_unit = unit_content.replace('"', '\\"')
+        unit_cmd = (
+            f'echo "{escaped_unit}" | tee /etc/systemd/system/{shlex.quote(service_name)}.service > /dev/null && '
+            f"systemctl daemon-reload && systemctl enable --now {shlex.quote(service_name)}"
+        )
+        code, _, stderr = await executor.run_sudo(unit_cmd, on_output=task.append_log)
+        if code != 0:
+            task.fail(t("systemd.start_failed", name=service_name, error=stderr.strip()))
             return
 
+        task.complete(t("installer.redis.done"))
+
+    async def _install_windows(
+        self,
+        executor: Executor,
+        task: TaskProgress,
+        port: int = 6379,
+        service_name: str = "redis-server",
+        data_dir: str | None = None,
+        redis_password: str | None = None,
+    ):
+        task.update(10, t("installer.redis.checking"))
+        if not await PackageManager.is_installed(executor, "redis-server"):
+            task.update(25, t("installer.redis.installing"))
+            res = await PackageManager.install(executor, "redis-server", on_output=task.append_log)
+            if not res["success"]:
+                task.fail(t("installer.redis.apt_failed", error=res.get("stderr", "")))
+                return
+
+        if port == 6379 and service_name == "redis-server":
+            task.update(75, t("installer.redis.starting"))
+            start_res = await SystemdManager.start(executor, "redis-server", on_output=task.append_log)
+            if not start_res["success"]:
+                task.fail(start_res["message"])
+                return
+            task.complete(t("installer.redis.done"))
+            return
+
+        target_data = data_dir or f"C:\\redis-{port}"
+        ps_cmd = (
+            f'powershell -NoProfile -Command "'
+            f"New-Item -ItemType Directory -Force -Path '{target_data}' | Out-Null; "
+            f"Set-Content -Path '{target_data}\\redis.conf' -Value 'port {port}'; "
+            f"$bin = (Get-Command redis-server -ErrorAction SilentlyContinue).Source; "
+            f"if (-not $bin) {{ throw 'redis-server not found' }}; "
+            f"sc.exe create '{service_name}' binPath= '\\\"$bin\\\" --service-run \\\"{target_data}\\redis.conf\\\"' start= auto; "
+            f"Start-Service -Name '{service_name}'\""
+        )
+        code, _, stderr = await executor.run(ps_cmd, on_output=task.append_log)
+        if code != 0:
+            task.fail(t("systemd.start_failed", name=service_name, error=stderr.strip()))
+            return
         task.complete(t("installer.redis.done"))

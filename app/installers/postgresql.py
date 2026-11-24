@@ -3,6 +3,8 @@ PostgreSQLInstaller: Automated installer for PostgreSQL.
 Supports standard system PostgreSQL (port 5432) and isolated multi-port PostgreSQL instances.
 """
 
+import base64
+import re
 import shlex
 from app.core.instance_manager import slugify_pg_service_name
 from app.i18n import t
@@ -37,12 +39,90 @@ class PostgreSQLInstaller(BaseInstaller):
         port = int(kwargs.get("port") or 5432)
         service_name = kwargs.get("service_name") or slugify_pg_service_name(port)
         data_dir = kwargs.get("data_dir")
+        db_name = (kwargs.get("db_name") or "").strip() or None
+        db_user = (kwargs.get("db_user") or "").strip() or None
+        db_password = (kwargs.get("db_password") or "").strip() or None
         if await executor.is_windows():
-            await self._install_windows(executor, task, port=port, service_name=service_name, data_dir=data_dir)
+            await self._install_windows(
+                executor, task,
+                port=port, service_name=service_name, data_dir=data_dir,
+                db_name=db_name, db_user=db_user, db_password=db_password,
+            )
         else:
-            await self._install_native(executor, task, port=port, service_name=service_name, data_dir=data_dir)
+            await self._install_native(
+                executor, task,
+                port=port, service_name=service_name, data_dir=data_dir,
+                db_name=db_name, db_user=db_user, db_password=db_password,
+            )
 
-    async def _install_native(self, executor: Executor, task: TaskProgress, port: int = 5432, service_name: str = "postgresql", data_dir: str | None = None):
+    @staticmethod
+    def _build_pg_init_sql(db_user: str | None, db_password: str | None) -> str:
+        """Construit le script SQL sécurisé pour créer ou mettre à jour le rôle PostgreSQL."""
+        if not db_user or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", db_user):
+            return ""
+        pwd_clause = ""
+        if db_password:
+            safe_pwd = db_password.replace("'", "''")
+            pwd_clause = f" PASSWORD '{safe_pwd}'"
+        return (
+            "DO $$\nBEGIN\n"
+            f"  IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = '{db_user}') THEN\n"
+            f'    CREATE ROLE "{db_user}" LOGIN{pwd_clause};\n'
+            "  ELSE\n"
+            f'    ALTER ROLE "{db_user}" WITH LOGIN{pwd_clause};\n'
+            "  END IF;\n"
+            "END\n$$;\n"
+        )
+
+    async def _configure_db_linux(
+        self,
+        executor: Executor,
+        task: TaskProgress,
+        port: int,
+        db_name: str | None,
+        db_user: str | None,
+        db_password: str | None,
+    ) -> bool:
+        if not db_name and not db_user:
+            return True
+        task.update(42, t("installer.pg.configuring_db", db=db_name or "melodi", user=db_user or "postgres"))
+        if db_user:
+            role_sql = self._build_pg_init_sql(db_user, db_password)
+            if role_sql:
+                b64 = base64.b64encode(role_sql.encode("utf-8")).decode("ascii")
+                cmd = f"printf '%s' {shlex.quote(b64)} | base64 -d | su - postgres -c 'psql -p {int(port)} -v ON_ERROR_STOP=1'"
+                code, _, stderr = await executor.run_sudo(cmd, on_output=task.append_log)
+                if code != 0:
+                    task.fail(t("installer.pg.db_config_failed", error=stderr.strip()))
+                    return False
+
+        if db_name and re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", db_name):
+            owner_clause = f' OWNER "{db_user}"' if (db_user and re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", db_user)) else ""
+            create_sql = f'CREATE DATABASE "{db_name}"{owner_clause};'
+            check_cmd = (
+                f"su - postgres -c \"psql -p {int(port)} -tAc \\\"SELECT 1 FROM pg_database WHERE datname='{db_name}'\\\"\""
+            )
+            c_chk, out_chk, _ = await executor.run_sudo(check_cmd)
+            if c_chk == 0 and out_chk.strip() != "1":
+                b64_db = base64.b64encode(create_sql.encode("utf-8")).decode("ascii")
+                cmd_db = f"printf '%s' {shlex.quote(b64_db)} | base64 -d | su - postgres -c 'psql -p {int(port)} -v ON_ERROR_STOP=1'"
+                code2, _, stderr2 = await executor.run_sudo(cmd_db, on_output=task.append_log)
+                if code2 != 0:
+                    task.fail(t("installer.pg.db_config_failed", error=stderr2.strip()))
+                    return False
+        return True
+
+    async def _install_native(
+        self,
+        executor: Executor,
+        task: TaskProgress,
+        port: int = 5432,
+        service_name: str = "postgresql",
+        data_dir: str | None = None,
+        db_name: str | None = None,
+        db_user: str | None = None,
+        db_password: str | None = None,
+    ):
         task.update(10, t("installer.pg.checking"))
         if not await PackageManager.is_installed(executor, "postgresql"):
             task.update(20, t("installer.pg.installing"))
@@ -56,6 +136,8 @@ class PostgreSQLInstaller(BaseInstaller):
             start_res = await SystemdManager.start(executor, "postgresql", on_output=task.append_log)
             if not start_res["success"]:
                 task.fail(start_res["message"])
+                return
+            if not await self._configure_db_linux(executor, task, port, db_name, db_user, db_password):
                 return
             task.complete(t("installer.pg.done"))
             return
@@ -97,9 +179,22 @@ class PostgreSQLInstaller(BaseInstaller):
             task.fail(t("systemd.start_failed", name=service_name, error=stderr.strip()))
             return
 
+        if not await self._configure_db_linux(executor, task, port, db_name, db_user, db_password):
+            return
+
         task.complete(t("installer.pg.done"))
 
-    async def _install_windows(self, executor: Executor, task: TaskProgress, port: int = 5432, service_name: str = "postgresql", data_dir: str | None = None):
+    async def _install_windows(
+        self,
+        executor: Executor,
+        task: TaskProgress,
+        port: int = 5432,
+        service_name: str = "postgresql",
+        data_dir: str | None = None,
+        db_name: str | None = None,
+        db_user: str | None = None,
+        db_password: str | None = None,
+    ):
         task.update(10, t("installer.pg.checking"))
         if not await PackageManager.is_installed(executor, "postgresql"):
             task.update(20, t("installer.pg.installing"))

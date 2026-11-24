@@ -96,7 +96,7 @@ def test_hot_language_switch_and_persistence(qtbot, tmp_path):
     assert win.pages["dashboard"].title_lbl.text() == "Dashboard"
     assert "Install" in win.sidebar._nav_buttons["install"][0].text()
     assert win.pages["install"].title_lbl.text() == "Setup Wizard"
-    assert win.pages["services"].title_lbl.text() == "Services (MELODI ERP & PostgreSQL)"
+    assert win.pages["services"].title_lbl.text() == "Services (MELODI ERP, PostgreSQL & Redis)"
 
     # Vérification persistance QSettings
     assert settings.value("language") == "en"

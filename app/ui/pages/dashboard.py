@@ -3,12 +3,14 @@ DashboardPage: Vue d'ensemble du serveur actif (jauges + instances MELODI ERP dy
 """
 
 import webbrowser
+import shiboken6
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QGridLayout, QScrollArea
 )
 from qasync import asyncSlot
 from app.i18n import t
+from app.system.docker_manager import DockerManager
 from app.system.system_info import SystemInfo
 from app.system.systemd_manager import SystemdManager
 from app.ui.app_context import AppContext
@@ -26,6 +28,7 @@ class DashboardPage(QWidget):
         self._last_metrics: dict | None = None
         self._service_states: dict[str, str] = {}
         self._service_rows: dict[str, tuple[StatusPill, QPushButton]] = {}
+        self._service_meta: dict[str, dict] = {}
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -131,17 +134,63 @@ class DashboardPage(QWidget):
         self._rebuild_service_rows()
         self.retranslate()
 
-    def _service_entries(self) -> list[tuple[str, str, int, bool]]:
-        """Retourne [(service_name, display_name, port, is_melodi), ...]."""
-        entries = []
+    def _service_entries(self) -> list[dict]:
+        """Retourne les métadonnées des services (MELODI ERP, PostgreSQL, Redis — natif ou Docker)."""
+        entries: list[dict] = []
         for inst in self.ctx.instance_manager.get_instances(self.ctx.current_server_id, kind="melodi"):
-            entries.append((inst["service_name"], inst["name"], int(inst.get("port", 5000)), True))
+            entries.append({
+                "id": inst["service_name"],
+                "label": inst["name"],
+                "port": int(inst.get("port", 5000)),
+                "is_melodi": True,
+                "deployment_mode": inst.get("deployment_mode", "native"),
+                "container_name": inst.get("container_name", inst["service_name"]),
+                "install_dir": inst.get("install_dir"),
+                "docker_compose_file": inst.get("docker_compose_file"),
+            })
         pg_list = self.ctx.instance_manager.get_pg_instances(self.ctx.current_server_id)
         if pg_list:
             for pg in pg_list:
-                entries.append((pg["service_name"], pg["name"], int(pg.get("port", 5432)), False))
+                entries.append({
+                    "id": pg["service_name"],
+                    "label": pg["name"],
+                    "port": int(pg.get("port", 5432)),
+                    "is_melodi": False,
+                    "deployment_mode": pg.get("deployment_mode", "native"),
+                    "container_name": pg.get("container_name", pg["service_name"]),
+                    "install_dir": pg.get("install_dir"),
+                    "docker_compose_file": pg.get("docker_compose_file"),
+                })
         else:
-            entries.append(("postgresql", "PostgreSQL", 5432, False))
+            entries.append({
+                "id": "postgresql",
+                "label": "PostgreSQL",
+                "port": 5432,
+                "is_melodi": False,
+                "deployment_mode": "native",
+            })
+
+        redis_list = self.ctx.instance_manager.get_redis_instances(self.ctx.current_server_id)
+        if redis_list:
+            for rd in redis_list:
+                entries.append({
+                    "id": rd["service_name"],
+                    "label": rd["name"],
+                    "port": int(rd.get("port", 6379)),
+                    "is_melodi": False,
+                    "deployment_mode": rd.get("deployment_mode", "native"),
+                    "container_name": rd.get("container_name", rd["service_name"]),
+                    "install_dir": rd.get("install_dir"),
+                    "docker_compose_file": rd.get("docker_compose_file"),
+                })
+        else:
+            entries.append({
+                "id": "redis-server",
+                "label": "Redis",
+                "port": 6379,
+                "is_melodi": False,
+                "deployment_mode": "native",
+            })
         return entries
 
     def _rebuild_service_rows(self) -> None:
@@ -151,6 +200,7 @@ class DashboardPage(QWidget):
                 item.widget().deleteLater()
         self._service_rows.clear()
         self._service_states.clear()
+        self._service_meta.clear()
 
         melodi_count = len(self.ctx.instance_manager.get_instances(self.ctx.current_server_id, kind="melodi"))
         self.open_btn.setEnabled(melodi_count > 0)
@@ -159,7 +209,13 @@ class DashboardPage(QWidget):
             empty_lbl.setObjectName("MutedText")
             self.services_rows_box.addWidget(empty_lbl)
 
-        for svc_id, label, port, is_melodi in self._service_entries():
+        for entry in self._service_entries():
+            svc_id = entry["id"]
+            label = entry["label"]
+            port = entry["port"]
+            is_melodi = entry["is_melodi"]
+            is_docker = entry.get("deployment_mode") == "docker"
+
             row_w = QWidget()
             row = QHBoxLayout(row_w)
             row.setContentsMargins(0, 0, 0, 0)
@@ -180,6 +236,13 @@ class DashboardPage(QWidget):
 
             row.addWidget(name_lbl)
             row.addWidget(port_lbl)
+            if is_docker:
+                dbadge = QLabel(t("services.badge_docker"))
+                dbadge.setStyleSheet(
+                    "background-color: rgba(56,189,248,0.16); color: #38bdf8; "
+                    "border-radius: 5px; padding: 1px 6px; font-size: 10px; font-weight: 600;"
+                )
+                row.addWidget(dbadge)
             row.addStretch()
             if is_melodi:
                 open_i = QPushButton()
@@ -192,6 +255,7 @@ class DashboardPage(QWidget):
 
             self.services_rows_box.addWidget(row_w)
             self._service_rows[svc_id] = (pill, action_btn)
+            self._service_meta[svc_id] = entry
             self._service_states[svc_id] = "checking"
 
         self._render_services()
@@ -304,7 +368,7 @@ class DashboardPage(QWidget):
 
     @asyncSlot()
     async def refresh_all(self):
-        if self._busy:
+        if self._busy or not shiboken6.isValid(self):
             return
         self._busy = True
         srv = self.ctx.current_server
@@ -313,13 +377,24 @@ class DashboardPage(QWidget):
 
         try:
             metrics = await SystemInfo.get_metrics(executor)
+            if not shiboken6.isValid(self):
+                return
             if metrics:
                 self._last_metrics = metrics
                 self._repaint_gauges()
 
             for svc_id in list(self._service_rows.keys()):
-                self._service_states[svc_id] = await SystemdManager.get_status(executor, svc_id)
-            self._render_services()
+                if not shiboken6.isValid(self):
+                    return
+                meta = self._service_meta.get(svc_id, {})
+                if meta.get("deployment_mode") == "docker":
+                    self._service_states[svc_id] = await DockerManager.get_container_status(
+                        executor, meta.get("container_name", svc_id)
+                    )
+                else:
+                    self._service_states[svc_id] = await SystemdManager.get_status(executor, svc_id)
+            if shiboken6.isValid(self):
+                self._render_services()
         except Exception as exc:
             self.ctx.emit_log(t("dashboard.refresh_error", error=exc))
         finally:
@@ -330,6 +405,8 @@ class DashboardPage(QWidget):
         if svc_id not in self._service_rows:
             return
         _, btn = self._service_rows[svc_id]
+        meta = self._service_meta.get(svc_id, {})
+        is_docker = meta.get("deployment_mode") == "docker"
         action = btn.property("action") or "start"
         btn.setEnabled(False)
         self._service_states[svc_id] = "running"
@@ -337,13 +414,28 @@ class DashboardPage(QWidget):
         executor = self.ctx.executor
 
         try:
-            if action == "stop":
-                res = await SystemdManager.stop(executor, svc_id, on_output=self.ctx.emit_log)
+            if is_docker:
+                cname = meta.get("container_name", svc_id)
+                if action == "stop":
+                    res = await DockerManager.stop_container(executor, cname, on_output=self.ctx.emit_log)
+                else:
+                    res = await DockerManager.start_container(
+                        executor,
+                        cname,
+                        compose_dir=meta.get("install_dir"),
+                        compose_file=meta.get("docker_compose_file"),
+                        on_output=self.ctx.emit_log,
+                    )
             else:
-                res = await SystemdManager.start(executor, svc_id, on_output=self.ctx.emit_log)
+                if action == "stop":
+                    res = await SystemdManager.stop(executor, svc_id, on_output=self.ctx.emit_log)
+                else:
+                    res = await SystemdManager.start(executor, svc_id, on_output=self.ctx.emit_log)
             self.ctx.show_toast(res["message"], "success" if res["success"] else "error")
         except Exception as exc:
             self.ctx.show_toast(str(exc), "error")
         finally:
-            btn.setEnabled(True)
-            await self.refresh_all()
+            if shiboken6.isValid(self) and svc_id in self._service_rows:
+                btn.setEnabled(True)
+            if shiboken6.isValid(self):
+                await self.refresh_all()

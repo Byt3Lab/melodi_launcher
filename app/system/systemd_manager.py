@@ -17,7 +17,12 @@ class SystemdManager:
 
     @staticmethod
     async def _win_service_pattern(service_name: str) -> str:
-        return "postgresql*" if "postgres" in service_name.lower() else service_name
+        low = service_name.lower()
+        if "postgres" in low:
+            return "postgresql*"
+        if low in ("redis", "redis-server"):
+            return "*redis*"
+        return service_name
 
     @staticmethod
     async def _is_active_raw(executor: Executor, service_name: str) -> tuple[int, bool]:

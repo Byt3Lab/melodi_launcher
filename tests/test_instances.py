@@ -114,19 +114,21 @@ def test_ui_multi_instances_and_port_validation(qtbot, tmp_path):
     win = MainWindow(ctx=ctx)
     qtbot.addWidget(win)
 
-    # Dashboard & Services affichent les 2 instances + postgresql
+    # Dashboard & Services affichent les 2 instances + postgresql + redis-server
     assert "melodi" in win.pages["dashboard"]._service_rows
     assert "melodi-boutique-2" in win.pages["dashboard"]._service_rows
     assert "postgresql" in win.pages["dashboard"]._service_rows
+    assert "redis-server" in win.pages["dashboard"]._service_rows
 
     assert "melodi" in win.pages["services"]._cards
     assert "melodi-boutique-2" in win.pages["services"]._cards
     assert "postgresql" in win.pages["services"]._cards
+    assert "redis-server" in win.pages["services"]._cards
 
-    # Logs combo contient live + 2 instances + postgresql = 4 entrées
-    assert win.pages["logs"].source_combo.count() == 4
+    # Logs combo contient live + 2 instances + postgresql + redis-server = 5 entrées
+    assert win.pages["logs"].source_combo.count() == 5
 
-    # Wizard : port suggéré automatiquement = 5002, et 5000 bloqué en conflit
+    # Wizard : port suggéré automatiquement = 5002, et 5000 bloqué en conflit à l'étape Options (mode natif)
     wiz = win.pages["install"]
     assert wiz.port_spin.value() == 5002
     wiz._step = 1
@@ -135,7 +137,10 @@ def test_ui_multi_instances_and_port_validation(qtbot, tmp_path):
     src.mkdir()
     wiz.source_edit.setText(str(src))
     wiz.instance_name_edit.setText("MELODI Boutique 3")
+    assert wiz.next_btn.isEnabled() is True
 
+    wiz._step = 2
+    wiz._update_step_ui()
     wiz.port_spin.setValue(5000)
     assert wiz.next_btn.isEnabled() is False
 
