@@ -74,20 +74,18 @@ class LogsPage(QWidget):
             label = f"{inst['name']} (:{inst.get('port', 5000)})"
             self.source_combo.addItem(t("logs.source_service", name=label), userData=inst["service_name"])
         pg_list = self.ctx.instance_manager.get_pg_instances(self.ctx.current_server_id)
-        if pg_list:
-            for pg in pg_list:
-                label = f"{pg['name']} (:{pg.get('port', 5432)})"
-                self.source_combo.addItem(t("logs.source_service", name=label), userData=pg["service_name"])
-        else:
+        if not any(pg.get("service_name") == "postgresql" for pg in pg_list):
             self.source_combo.addItem(t("logs.source_service", name="postgresql"), userData="postgresql")
+        for pg in pg_list:
+            label = f"{pg['name']} (:{pg.get('port', 5432)})"
+            self.source_combo.addItem(t("logs.source_service", name=label), userData=pg["service_name"])
 
         redis_list = self.ctx.instance_manager.get_redis_instances(self.ctx.current_server_id)
-        if redis_list:
-            for rd in redis_list:
-                label = f"{rd['name']} (:{rd.get('port', 6379)})"
-                self.source_combo.addItem(t("logs.source_service", name=label), userData=rd["service_name"])
-        else:
+        if not any(rd.get("service_name") == "redis-server" for rd in redis_list):
             self.source_combo.addItem(t("logs.source_service", name="redis-server"), userData="redis-server")
+        for rd in redis_list:
+            label = f"{rd['name']} (:{rd.get('port', 6379)})"
+            self.source_combo.addItem(t("logs.source_service", name=label), userData=rd["service_name"])
 
         for i in range(self.source_combo.count()):
             if self.source_combo.itemData(i) == prev:

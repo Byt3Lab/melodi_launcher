@@ -8,7 +8,7 @@ import os
 import re
 import unicodedata
 from typing import Dict, List, Optional, Any
-from app.utils.helpers import get_project_root
+from app.utils.helpers import get_user_config_dir
 
 
 def slugify_service_name(name: str) -> str:
@@ -48,7 +48,7 @@ def win_task_name_for_service(service_name: str) -> str:
 class InstanceManager:
     def __init__(self, instances_file_path: Optional[str] = None):
         if instances_file_path is None:
-            instances_file_path = os.path.join(get_project_root(), "config", "instances.json")
+            instances_file_path = os.path.join(get_user_config_dir(), "instances.json")
         self.instances_file_path = instances_file_path
         self._instances: Dict[str, Dict[str, Any]] = {}
         self.load()

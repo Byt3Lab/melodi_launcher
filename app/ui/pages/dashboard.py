@@ -149,19 +149,7 @@ class DashboardPage(QWidget):
                 "docker_compose_file": inst.get("docker_compose_file"),
             })
         pg_list = self.ctx.instance_manager.get_pg_instances(self.ctx.current_server_id)
-        if pg_list:
-            for pg in pg_list:
-                entries.append({
-                    "id": pg["service_name"],
-                    "label": pg["name"],
-                    "port": int(pg.get("port", 5432)),
-                    "is_melodi": False,
-                    "deployment_mode": pg.get("deployment_mode", "native"),
-                    "container_name": pg.get("container_name", pg["service_name"]),
-                    "install_dir": pg.get("install_dir"),
-                    "docker_compose_file": pg.get("docker_compose_file"),
-                })
-        else:
+        if not any(pg.get("service_name") == "postgresql" for pg in pg_list):
             entries.append({
                 "id": "postgresql",
                 "label": "PostgreSQL",
@@ -169,27 +157,37 @@ class DashboardPage(QWidget):
                 "is_melodi": False,
                 "deployment_mode": "native",
             })
+        for pg in pg_list:
+            entries.append({
+                "id": pg["service_name"],
+                "label": pg["name"],
+                "port": int(pg.get("port", 5432)),
+                "is_melodi": False,
+                "deployment_mode": pg.get("deployment_mode", "native"),
+                "container_name": pg.get("container_name", pg["service_name"]),
+                "install_dir": pg.get("install_dir"),
+                "docker_compose_file": pg.get("docker_compose_file"),
+            })
 
         redis_list = self.ctx.instance_manager.get_redis_instances(self.ctx.current_server_id)
-        if redis_list:
-            for rd in redis_list:
-                entries.append({
-                    "id": rd["service_name"],
-                    "label": rd["name"],
-                    "port": int(rd.get("port", 6379)),
-                    "is_melodi": False,
-                    "deployment_mode": rd.get("deployment_mode", "native"),
-                    "container_name": rd.get("container_name", rd["service_name"]),
-                    "install_dir": rd.get("install_dir"),
-                    "docker_compose_file": rd.get("docker_compose_file"),
-                })
-        else:
+        if not any(rd.get("service_name") == "redis-server" for rd in redis_list):
             entries.append({
                 "id": "redis-server",
                 "label": "Redis",
                 "port": 6379,
                 "is_melodi": False,
                 "deployment_mode": "native",
+            })
+        for rd in redis_list:
+            entries.append({
+                "id": rd["service_name"],
+                "label": rd["name"],
+                "port": int(rd.get("port", 6379)),
+                "is_melodi": False,
+                "deployment_mode": rd.get("deployment_mode", "native"),
+                "container_name": rd.get("container_name", rd["service_name"]),
+                "install_dir": rd.get("install_dir"),
+                "docker_compose_file": rd.get("docker_compose_file"),
             })
         return entries
 

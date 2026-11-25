@@ -19,7 +19,7 @@ class DockerManager:
     ) -> tuple[int, str, str]:
         """Exécute une commande docker, avec repli sudo sous Linux en cas de permission refusée."""
         code, stdout, stderr = await executor.run(cmd, timeout=timeout, on_output=on_output)
-        if code != 0 and not await executor.is_windows():
+        if code != 0 and not await executor.is_windows() and not await executor.is_macos():
             err_low = (stderr or "").lower()
             if "permission denied" in err_low or "got permission denied" in err_low:
                 code, stdout, stderr = await executor.run_sudo(cmd, timeout=timeout, on_output=on_output)
@@ -216,6 +216,10 @@ class DockerManager:
             )
             code, stdout, _ = await executor.run(cmd, timeout=5.0)
             port_in_use = code == 0 and stdout.strip().lower() == "used"
+        elif await executor.is_macos():
+            cmd = f'sh -c "lsof -iTCP:{int(port)} -sTCP:LISTEN -P -n >/dev/null 2>&1 && echo used || echo free"'
+            code, stdout, _ = await executor.run(cmd, timeout=5.0)
+            port_in_use = code == 0 and "used" in stdout.lower()
         else:
             cmd = f'sh -c "ss -tlnH sport = :{int(port)} 2>/dev/null | grep -q . && echo used || echo free"'
             code, stdout, _ = await executor.run(cmd, timeout=5.0)

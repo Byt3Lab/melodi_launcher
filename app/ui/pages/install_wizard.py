@@ -6,6 +6,7 @@ InstallWizardPage: Assistant de déploiement MELODI ERP, PostgreSQL et Redis
 import asyncio
 import os
 import re
+import sys
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QStackedWidget,
     QComboBox, QRadioButton, QLineEdit, QCheckBox, QProgressBar, QFileDialog,
@@ -206,7 +207,7 @@ class InstallWizardPage(QWidget):
         form.addRow(self.instance_name_label, self.instance_name_edit)
 
         self.dest_label = QLabel()
-        default_dir = "C:\\melodi" if os.name == "nt" else "/opt/melodi"
+        default_dir = "C:\\melodi" if os.name == "nt" else ("~/melodi" if sys.platform == "darwin" else "/opt/melodi")
         self.dest_edit = QLineEdit(default_dir)
         self.dest_edit.textChanged.connect(self._validate_current_step)
         form.addRow(self.dest_label, self.dest_edit)
@@ -382,6 +383,14 @@ class InstallWizardPage(QWidget):
         self.docker_env_heading = QLabel()
         self.docker_env_heading.setObjectName("SectionTitle")
         self.docker_env_card.body_layout.addWidget(self.docker_env_heading)
+
+        net_form = QFormLayout()
+        net_form.setSpacing(8)
+        self.docker_network_lbl = QLabel()
+        self.docker_network_edit = QLineEdit()
+        self.docker_network_edit.textChanged.connect(self._validate_current_step)
+        net_form.addRow(self.docker_network_lbl, self.docker_network_edit)
+        self.docker_env_card.body_layout.addLayout(net_form)
 
         # Groupe MELODI Docker
         self.docker_melodi_group = QGroupBox()
@@ -594,6 +603,8 @@ class InstallWizardPage(QWidget):
         self.chk_service.setText(t("wizard.comp.service"))
 
         self.docker_env_heading.setText(t("wizard.comp.docker_env_heading"))
+        self.docker_network_lbl.setText(t("wizard.comp.docker_network_label"))
+        self.docker_network_edit.setPlaceholderText(t("wizard.comp.docker_network_placeholder"))
         self.docker_melodi_group.setTitle(t("wizard.comp.docker_melodi_group"))
         self.dm_container_lbl.setText(t("wizard.comp.docker_container_name"))
         self.dm_port_lbl.setText(t("wizard.comp.docker_melodi_port"))
@@ -745,8 +756,10 @@ class InstallWizardPage(QWidget):
         slug = slugify_service_name(text)
         self.service_name_edit.setText(slug)
         cur = self.dest_edit.text().strip()
-        if cur.startswith("C:\\") or (os.name == "nt" and not cur.startswith("/")):
+        if cur.startswith("C:\\") or (os.name == "nt" and not cur.startswith("/") and not cur.startswith("~")):
             self.dest_edit.setText(f"C:\\{slug}")
+        elif cur.startswith("~") or sys.platform == "darwin":
+            self.dest_edit.setText(f"~/{slug}")
         else:
             self.dest_edit.setText(f"/opt/{slug}")
         self._validate_current_step()
@@ -811,10 +824,13 @@ class InstallWizardPage(QWidget):
             if res.get("success"):
                 self._target_state = "connected"
                 is_win = await self.ctx.executor.is_windows()
+                is_mac = await self.ctx.executor.is_macos()
                 cur_dest = self.dest_edit.text().strip()
-                if is_win and cur_dest == "/opt/melodi":
+                if is_win and cur_dest in ("/opt/melodi", "~/melodi"):
                     self.dest_edit.setText("C:\\melodi")
-                elif not is_win and cur_dest == "C:\\melodi":
+                elif is_mac and cur_dest in ("/opt/melodi", "C:\\melodi"):
+                    self.dest_edit.setText("~/melodi")
+                elif not is_win and not is_mac and cur_dest in ("C:\\melodi", "~/melodi"):
                     self.dest_edit.setText("/opt/melodi")
                 await self._check_docker_availability()
                 self.ctx.show_toast(t("servers.conn_success"), "success")
@@ -884,7 +900,11 @@ class InstallWizardPage(QWidget):
                 valid = False
             elif self.rb_mode_docker.isChecked():
                 cname_pat = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
-                if has_melodi and not cname_pat.match(self.docker_melodi_container_edit.text().strip()):
+                net_val = self.docker_network_edit.text().strip()
+                if net_val and not cname_pat.match(net_val):
+                    self.comp_hint.setText(t("wizard.comp.hint_network_name"))
+                    valid = False
+                elif has_melodi and not cname_pat.match(self.docker_melodi_container_edit.text().strip()):
                     self.comp_hint.setText(t("wizard.comp.hint_container_name"))
                     valid = False
                 elif has_pg and not cname_pat.match(self.docker_pg_container_edit.text().strip()):
@@ -959,6 +979,7 @@ class InstallWizardPage(QWidget):
 
     def _collect_docker_env_config(self) -> dict:
         return {
+            "MELODI_NETWORK": self.docker_network_edit.text().strip(),
             "MELODI_CONTAINER_NAME": self.docker_melodi_container_edit.text().strip() or "melodi",
             "MELODI_PORT": self.docker_melodi_port_spin.value(),
             "POSTGRES_CONTAINER_NAME": self.docker_pg_container_edit.text().strip() or "melodi_postgres",
@@ -995,6 +1016,8 @@ class InstallWizardPage(QWidget):
                 opts.append(f"PostgreSQL ({cfg['POSTGRES_CONTAINER_NAME']} :{cfg['POSTGRES_PORT']}, DB={cfg['DB_NAME']})")
             if self.chk_redis.isChecked():
                 opts.append(f"Redis ({cfg['REDIS_CONTAINER_NAME']} :{cfg['REDIS_PORT']})")
+            if cfg.get("MELODI_NETWORK"):
+                opts.append(f"Network={cfg['MELODI_NETWORK']}")
             summary_port = cfg["MELODI_PORT"]
         else:
             if self.chk_melodi.isChecked():

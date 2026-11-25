@@ -41,6 +41,10 @@ class Executor(ABC):
         """Retourne True si la machine cible tourne sous Windows."""
         return (await self.detect_os()) == "windows"
 
+    async def is_macos(self) -> bool:
+        """Retourne True si la machine cible tourne sous macOS (Darwin)."""
+        return (await self.detect_os()) == "darwin"
+
     @abstractmethod
     async def connect(self) -> bool:
         """Établit la connexion si nécessaire."""

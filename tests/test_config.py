@@ -33,3 +33,24 @@ def test_settings_update(tmp_path):
     # Reload from disk
     sm2 = SettingsManager(config_file)
     assert sm2.get("server", "port") == 9090
+
+
+def test_user_config_dir_and_pyinstaller_spec_no_personal_config(monkeypatch, tmp_path):
+    import sys
+    from app.utils.helpers import get_project_root, get_user_config_dir
+
+    # En dev : pointe vers <project_root>/config
+    root = get_project_root()
+    assert get_user_config_dir() == os.path.join(root, "config")
+
+    # En mode PyInstaller (frozen) : pointe vers XDG_CONFIG_HOME/melodi-launcher
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    assert get_user_config_dir() == os.path.join(str(tmp_path), "melodi-launcher")
+
+    # launcher.spec ne doit pas embarquer le dossier config/ personnel
+    spec_path = os.path.join(root, "launcher.spec")
+    with open(spec_path, "r", encoding="utf-8") as f:
+        spec_text = f.read()
+    assert "('config', 'config')" not in spec_text
+    assert "'shiboken6'" in spec_text

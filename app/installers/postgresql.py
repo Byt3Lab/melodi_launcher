@@ -48,6 +48,12 @@ class PostgreSQLInstaller(BaseInstaller):
                 port=port, service_name=service_name, data_dir=data_dir,
                 db_name=db_name, db_user=db_user, db_password=db_password,
             )
+        elif await executor.is_macos():
+            await self._install_macos(
+                executor, task,
+                port=port, service_name=service_name, data_dir=data_dir,
+                db_name=db_name, db_user=db_user, db_password=db_password,
+            )
         else:
             await self._install_native(
                 executor, task,
@@ -182,6 +188,128 @@ class PostgreSQLInstaller(BaseInstaller):
         if not await self._configure_db_linux(executor, task, port, db_name, db_user, db_password):
             return
 
+        task.complete(t("installer.pg.done"))
+
+    async def _configure_db_macos(
+        self,
+        executor: Executor,
+        task: TaskProgress,
+        port: int,
+        pg_bin: str,
+        db_name: str | None,
+        db_user: str | None,
+        db_password: str | None,
+    ) -> bool:
+        if not db_name and not db_user:
+            return True
+        task.update(42, t("installer.pg.configuring_db", db=db_name or "melodi", user=db_user or "postgres"))
+        psql_bin = f"{pg_bin}/psql" if pg_bin else "psql"
+        if db_user:
+            role_sql = self._build_pg_init_sql(db_user, db_password)
+            if role_sql:
+                b64 = base64.b64encode(role_sql.encode("utf-8")).decode("ascii")
+                cmd = f"printf '%s' {shlex.quote(b64)} | base64 -D | {shlex.quote(psql_bin)} -d postgres -p {int(port)} -v ON_ERROR_STOP=1"
+                code, _, stderr = await executor.run(cmd, on_output=task.append_log)
+                if code != 0:
+                    task.fail(t("installer.pg.db_config_failed", error=stderr.strip()))
+                    return False
+
+        if db_name and re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", db_name):
+            owner_clause = f' OWNER "{db_user}"' if (db_user and re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", db_user)) else ""
+            create_sql = f'CREATE DATABASE "{db_name}"{owner_clause};'
+            check_cmd = f"{shlex.quote(psql_bin)} -d postgres -p {int(port)} -tAc \"SELECT 1 FROM pg_database WHERE datname='{db_name}'\""
+            c_chk, out_chk, _ = await executor.run(check_cmd)
+            if c_chk == 0 and out_chk.strip() != "1":
+                b64_db = base64.b64encode(create_sql.encode("utf-8")).decode("ascii")
+                cmd_db = f"printf '%s' {shlex.quote(b64_db)} | base64 -D | {shlex.quote(psql_bin)} -d postgres -p {int(port)} -v ON_ERROR_STOP=1"
+                code2, _, stderr2 = await executor.run(cmd_db, on_output=task.append_log)
+                if code2 != 0:
+                    task.fail(t("installer.pg.db_config_failed", error=stderr2.strip()))
+                    return False
+        return True
+
+    async def _install_macos(
+        self,
+        executor: Executor,
+        task: TaskProgress,
+        port: int = 5432,
+        service_name: str = "postgresql",
+        data_dir: str | None = None,
+        db_name: str | None = None,
+        db_user: str | None = None,
+        db_password: str | None = None,
+    ):
+        task.update(10, t("installer.pg.checking"))
+        if not await PackageManager.is_installed(executor, "postgresql"):
+            task.update(20, t("installer.pg.installing"))
+            res = await PackageManager.install(executor, "postgresql", on_output=task.append_log)
+            if not res["success"]:
+                task.fail(t("installer.pg.apt_failed", error=res.get("stderr", "")))
+                return
+
+        c_bin, o_bin, _ = await executor.run(
+            "dirname $(ls /opt/homebrew/opt/postgresql*/bin/postgres /usr/local/opt/postgresql*/bin/postgres 2>/dev/null | tail -n 1)"
+        )
+        pg_bin = o_bin.strip() if c_bin == 0 and o_bin.strip() else "/opt/homebrew/opt/postgresql@16/bin"
+
+        if port == 5432 and service_name == "postgresql":
+            task.update(35, t("installer.pg.starting"))
+            start_res = await SystemdManager.start(executor, "postgresql", on_output=task.append_log)
+            if not start_res["success"]:
+                task.fail(start_res["message"])
+                return
+            if not await self._configure_db_macos(executor, task, port, pg_bin, db_name, db_user, db_password):
+                return
+            task.complete(t("installer.pg.done"))
+            return
+
+        # Instance PostgreSQL isolée sur macOS (LaunchAgent)
+        c_h, o_h, _ = await executor.run("echo $HOME")
+        home = o_h.strip() if c_h == 0 and o_h.strip() else "/tmp"
+        target_data = data_dir or f"{home}/Library/Application Support/melodi-postgres-{port}"
+        init_cmd = (
+            f"mkdir -p {shlex.quote(target_data)} && "
+            f"(test -f {shlex.quote(target_data)}/PG_VERSION || {shlex.quote(pg_bin)}/initdb -D {shlex.quote(target_data)}) && "
+            f"grep -q '^port =' {shlex.quote(target_data)}/postgresql.conf "
+            f"&& sed -i '' 's/^port =.*/port = {port}/' {shlex.quote(target_data)}/postgresql.conf "
+            f"|| echo 'port = {port}' >> {shlex.quote(target_data)}/postgresql.conf"
+        )
+        code, _, stderr = await executor.run(init_cmd, on_output=task.append_log)
+        if code != 0:
+            task.fail(f"Échec initialisation PostgreSQL ({port}) : {stderr.strip()}")
+            return
+
+        task.update(35, t("installer.pg.starting"))
+        plist_dir = f"{home}/Library/LaunchAgents"
+        log_dir = f"{home}/Library/Logs/melodi"
+        plist_path = f"{plist_dir}/com.melodi.{service_name}.plist"
+        plist_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+            '<plist version="1.0"><dict>\n'
+            f"<key>Label</key><string>com.melodi.{service_name}</string>\n"
+            "<key>ProgramArguments</key><array>\n"
+            f"<string>{pg_bin}/postgres</string><string>-D</string><string>{target_data}</string><string>-p</string><string>{port}</string>\n"
+            "</array>\n"
+            "<key>RunAtLoad</key><true/><key>KeepAlive</key><true/>\n"
+            f"<key>StandardOutPath</key><string>{log_dir}/{service_name}.log</string>\n"
+            f"<key>StandardErrorPath</key><string>{log_dir}/{service_name}.log</string>\n"
+            "</dict></plist>\n"
+        )
+        b64 = base64.b64encode(plist_xml.encode("utf-8")).decode("ascii")
+        cmd_plist = (
+            f"mkdir -p {shlex.quote(plist_dir)} {shlex.quote(log_dir)} && "
+            f"printf '%s' {shlex.quote(b64)} | base64 -D > {shlex.quote(plist_path)} && "
+            f"(launchctl unload {shlex.quote(plist_path)} 2>/dev/null || true) && "
+            f"launchctl load -w {shlex.quote(plist_path)}"
+        )
+        code2, _, stderr2 = await executor.run(cmd_plist, on_output=task.append_log)
+        if code2 != 0:
+            task.fail(t("systemd.start_failed", name=service_name, error=stderr2.strip()))
+            return
+
+        if not await self._configure_db_macos(executor, task, port, pg_bin, db_name, db_user, db_password):
+            return
         task.complete(t("installer.pg.done"))
 
     async def _install_windows(

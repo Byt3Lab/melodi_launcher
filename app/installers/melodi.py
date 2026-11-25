@@ -5,6 +5,7 @@ configuring a Python virtual environment (venv) and creating an auto-start syste
 """
 
 import asyncio
+import base64
 import os
 import shlex
 import shutil
@@ -40,6 +41,57 @@ StandardError=append:/var/log/{service_name}.log
 
 [Install]
 WantedBy=multi-user.target
+"""
+
+MACOS_PLIST_TEMPLATE = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.melodi.{service_name}</string>
+    <key>WorkingDirectory</key>
+    <string>{app_dir}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{python_bin}</string>
+        <string>-m</string>
+        <string>scripts.start</string>
+        <string>--plateform</string>
+        <string>{plateform}</string>
+        <string>--env</string>
+        <string>{env}</string>
+        <string>--port</string>
+        <string>{port}</string>
+        <string>--service_name</string>
+        <string>{service_name}</string>
+        <string>--host</string>
+        <string>{host}</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PYTHONUNBUFFERED</key>
+        <string>1</string>
+        <key>PYTHONDONTWRITEBYTECODE</key>
+        <string>1</string>
+        <key>PORT</key>
+        <string>{port}</string>
+        <key>MELODI_PORT</key>
+        <string>{port}</string>
+        <key>PGPORT</key>
+        <string>{pg_port}</string>
+        <key>REDIS_PORT</key>
+        <string>{redis_port}</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>{log_path}</string>
+    <key>StandardErrorPath</key>
+    <string>{log_path}</string>
+</dict>
+</plist>
 """
 
 
@@ -114,19 +166,21 @@ class MelodiInstaller(BaseInstaller):
             return None
 
         is_win = await executor.is_windows()
+        is_mac = await executor.is_macos()
 
         if executor.name == "Localhost":
             if os.path.abspath(source_dir) == os.path.abspath(destination_dir):
                 task.append_log(t("installer.melodi.copy_ok"))
                 return destination_dir
 
-            if is_win:
-                task.update(35, t("installer.melodi.copying_folder", src=source_dir, dest=destination_dir))
+            if is_win or is_mac:
+                dest_expanded = os.path.expanduser(destination_dir)
+                task.update(35, t("installer.melodi.copying_folder", src=source_dir, dest=dest_expanded))
                 try:
-                    os.makedirs(destination_dir, exist_ok=True)
-                    await asyncio.to_thread(shutil.copytree, source_dir, destination_dir, dirs_exist_ok=True)
+                    os.makedirs(dest_expanded, exist_ok=True)
+                    await asyncio.to_thread(shutil.copytree, source_dir, dest_expanded, dirs_exist_ok=True)
                     task.append_log(t("installer.melodi.copy_ok"))
-                    return destination_dir
+                    return dest_expanded
                 except Exception as exc:
                     task.fail(t("installer.melodi.copy_failed", error=str(exc)))
                     return None
@@ -346,7 +400,8 @@ class MelodiInstaller(BaseInstaller):
 
     async def install(self, executor: Executor, task: TaskProgress, **kwargs):
         is_win = await executor.is_windows()
-        default_dest = "C:\\melodi" if is_win else "/opt/melodi"
+        is_mac = await executor.is_macos()
+        default_dest = "C:\\melodi" if is_win else ("~/melodi" if is_mac else "/opt/melodi")
 
         if kwargs.get("deploy_only"):
             if kwargs.get("source_dir"):
@@ -364,8 +419,99 @@ class MelodiInstaller(BaseInstaller):
 
         if is_win:
             await self._install_windows(executor, task, **kwargs)
+        elif is_mac:
+            await self._install_macos(executor, task, **kwargs)
         else:
             await self._install_native(executor, task, **kwargs)
+
+    async def _install_macos(self, executor: Executor, task: TaskProgress, **kwargs):
+        setup_venv = kwargs.get("setup_venv", True)
+        setup_service = kwargs.get("setup_service", True)
+        on_step_done = kwargs.get("on_step_done")
+        service_name = kwargs.get("service_name") or "melodi"
+        port = int(kwargs.get("port") or 5000)
+
+        task.update(10, t("installer.melodi.checking_deps"))
+        py_code, _, _ = await executor.run("which python3")
+        if py_code != 0:
+            deps_res = await PackageManager.install(executor, "python3", on_output=task.append_log)
+            if not deps_res["success"]:
+                task.fail(t("installer.melodi.deps_failed", error=deps_res.get("stderr", "")))
+                return
+
+        raw_dest = kwargs.get("destination_dir") or kwargs.get("target_dir") or f"$HOME/melodi/{service_name}"
+        if raw_dest.startswith("~"):
+            c_h, o_h, _ = await executor.run("echo $HOME")
+            home = o_h.strip() if c_h == 0 and o_h.strip() else os.path.expanduser("~")
+            app_dir = raw_dest.replace("~", home, 1)
+        else:
+            app_dir = raw_dest
+
+        if kwargs.get("source_dir"):
+            deployed_dir = await self.deploy_source_folder(executor, task, kwargs["source_dir"], app_dir)
+            if not deployed_dir or task.is_failed():
+                return
+            app_dir = deployed_dir
+        elif kwargs.get("zip_path") or kwargs.get("url") or kwargs.get("download_url"):
+            deployed_dir = await self.deploy_archive(executor, task, **kwargs)
+            if not deployed_dir or task.is_failed():
+                return
+            app_dir = deployed_dir
+        else:
+            task.update(25, t("installer.melodi.prep_dir", path=app_dir))
+            code, _, stderr = await executor.run(f"mkdir -p {shlex.quote(app_dir)}", on_output=task.append_log)
+            if code != 0:
+                task.fail(t("installer.melodi.mkdir_failed", path=app_dir, error=stderr))
+                return
+
+        if callable(on_step_done):
+            on_step_done("melodi", "success")
+
+        if setup_venv:
+            if callable(on_step_done):
+                on_step_done("venv", "running")
+            task.update(55, t("installer.melodi.creating_venv", path=app_dir))
+            code, _, stderr = await executor.run(f"python3 -m venv {shlex.quote(app_dir)}/venv", on_output=task.append_log)
+            if code != 0:
+                if callable(on_step_done):
+                    on_step_done("venv", "error")
+                task.fail(t("installer.melodi.venv_failed", error=stderr))
+                return
+
+            task.update(70, t("installer.melodi.installing_pip"))
+            check_req_code, _, _ = await executor.run(f"test -f {shlex.quote(app_dir)}/requirements.txt")
+            if check_req_code == 0:
+                pip_cmd = f"{shlex.quote(app_dir)}/venv/bin/pip install --upgrade pip && {shlex.quote(app_dir)}/venv/bin/pip install -r {shlex.quote(app_dir)}/requirements.txt"
+                code, _, stderr = await executor.run(pip_cmd, timeout=300.0, on_output=task.append_log)
+                if code != 0:
+                    task.update(75, t("installer.melodi.pip_warn", error=stderr.strip()[:200]))
+            if callable(on_step_done):
+                on_step_done("venv", "success")
+
+        if setup_service:
+            if callable(on_step_done):
+                on_step_done("service", "running")
+            task.update(85, t("installer.melodi.configuring_systemd"))
+            ok, err = await MelodiInstaller.create_service(
+                executor,
+                service_name=service_name,
+                app_dir=app_dir,
+                port=port,
+                use_venv=setup_venv,
+                pg_service_name=kwargs.get("pg_service_name") or "postgresql",
+                pg_port=int(kwargs.get("pg_port") or 5432),
+                redis_port=int(kwargs.get("redis_port") or 6379),
+                on_output=task.append_log,
+            )
+            if not ok:
+                if callable(on_step_done):
+                    on_step_done("service", "error")
+                task.fail(t("installer.melodi.systemd_failed", error=err))
+                return
+            if callable(on_step_done):
+                on_step_done("service", "success")
+
+        task.complete(t("installer.melodi.done", path=app_dir))
 
     async def _install_windows(self, executor: Executor, task: TaskProgress, **kwargs):
         setup_venv = kwargs.get("setup_venv", True)
@@ -582,6 +728,39 @@ class MelodiInstaller(BaseInstaller):
                 return False, stderr.strip()
             await executor.run(f'powershell -NoProfile -Command "Start-ScheduledTask -TaskName \'{task_name}\'"', on_output=on_output)
             return True, ""
+
+        if await executor.is_macos():
+            c_h, o_h, _ = await executor.run("echo $HOME")
+            home = o_h.strip() if c_h == 0 and o_h.strip() else os.path.expanduser("~")
+            if use_venv is None:
+                c_v, _, _ = await executor.run(f"test -x {shlex.quote(app_dir)}/venv/bin/python3")
+                use_venv = c_v == 0
+            python_bin = f"{app_dir}/venv/bin/python3" if use_venv else "/usr/bin/python3"
+            log_dir = f"{home}/Library/Logs/melodi"
+            log_path = f"{log_dir}/{service_name}.log"
+            plist_dir = f"{home}/Library/LaunchAgents"
+            plist_path = f"{plist_dir}/com.melodi.{service_name}.plist"
+            plist_xml = MACOS_PLIST_TEMPLATE.format(
+                service_name=service_name,
+                app_dir=app_dir,
+                python_bin=python_bin,
+                plateform=plateform or "darwin",
+                env=env,
+                port=port,
+                host=host,
+                pg_port=pg_port,
+                redis_port=redis_port,
+                log_path=log_path,
+            )
+            b64 = base64.b64encode(plist_xml.encode("utf-8")).decode("ascii")
+            cmd = (
+                f"mkdir -p {shlex.quote(plist_dir)} {shlex.quote(log_dir)} && "
+                f"printf '%s' {shlex.quote(b64)} | base64 -D > {shlex.quote(plist_path)} && "
+                f"(launchctl unload {shlex.quote(plist_path)} 2>/dev/null || true) && "
+                f"launchctl load -w {shlex.quote(plist_path)}"
+            )
+            code, _, stderr = await executor.run(cmd, on_output=on_output)
+            return code == 0, stderr.strip()
 
         if use_venv is None:
             c_v, _, _ = await executor.run(f"test -x {shlex.quote(app_dir)}/venv/bin/python3")

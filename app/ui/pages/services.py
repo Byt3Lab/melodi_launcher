@@ -351,8 +351,10 @@ class ServicesPage(QWidget):
 
     def _pg_entries(self) -> list[dict]:
         pg_list = self.ctx.instance_manager.get_pg_instances(self.ctx.current_server_id)
-        if not pg_list:
-            return [{
+        entries = []
+        has_default = any(inst.get("service_name") == "postgresql" for inst in pg_list)
+        if not has_default:
+            entries.append({
                 "id": "postgresql",
                 "instance_id": None,
                 "name": "PostgreSQL",
@@ -363,8 +365,7 @@ class ServicesPage(QWidget):
                 "desc_key": "services.pg_desc",
                 "is_melodi": False,
                 "is_default": True,
-            }]
-        entries = []
+            })
         for inst in pg_list:
             entries.append({
                 "id": inst["service_name"],
@@ -384,8 +385,10 @@ class ServicesPage(QWidget):
 
     def _redis_entries(self) -> list[dict]:
         redis_list = self.ctx.instance_manager.get_redis_instances(self.ctx.current_server_id)
-        if not redis_list:
-            return [{
+        entries = []
+        has_default = any(inst.get("service_name") == "redis-server" for inst in redis_list)
+        if not has_default:
+            entries.append({
                 "id": "redis-server",
                 "instance_id": None,
                 "name": "Redis",
@@ -396,8 +399,7 @@ class ServicesPage(QWidget):
                 "desc_key": "services.redis_desc",
                 "is_melodi": False,
                 "is_default": True,
-            }]
-        entries = []
+            })
         for inst in redis_list:
             entries.append({
                 "id": inst["service_name"],

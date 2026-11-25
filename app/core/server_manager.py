@@ -10,7 +10,7 @@ from app.remote.executor import Executor
 from app.remote.local_executor import LocalExecutor
 from app.remote.ssh_executor import SSHExecutor
 from app.remote.credential_manager import CredentialManager
-from app.utils.helpers import get_project_root
+from app.utils.helpers import get_user_config_dir
 
 DEFAULT_SERVERS = [
     {
@@ -29,7 +29,7 @@ DEFAULT_SERVERS = [
 class ServerManager:
     def __init__(self, servers_file_path: Optional[str] = None):
         if servers_file_path is None:
-            servers_file_path = os.path.join(get_project_root(), "config", "servers.json")
+            servers_file_path = os.path.join(get_user_config_dir(), "servers.json")
         self.servers_file_path = servers_file_path
         self.credentials = CredentialManager()
         self._servers: Dict[str, Dict[str, Any]] = {}

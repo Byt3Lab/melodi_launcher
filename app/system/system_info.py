@@ -65,6 +65,16 @@ class SystemInfo:
                 "Write-Output ('UPTIME: ' + $up.Days + 'd ' + $up.Hours + 'h ' + $up.Minutes + 'm')\""
             )
             cmd = ps
+        elif await executor.is_macos():
+            cmd = (
+                "echo CPU: $(top -l 1 -n 0 | awk '/CPU usage/{gsub(/%/,\"\"); print $3 + $5}') && "
+                "echo MEM: $(vm_stat | awk -v tot=$(sysctl -n hw.memsize) "
+                "'/page size of/{ps=$8} /Pages active/{a=$3} /Pages wired/{w=$4} "
+                "END{gsub(/\\./,\"\",a); gsub(/\\./,\"\",w); u=(a+w)*ps/1073741824; t=tot/1073741824; "
+                "printf \"%.1f %.1f %.1f\", u, t, (t>0 ? u*100/t : 0)}') && "
+                "echo DISK: $(df -h / | awk 'NR==2{printf \"%s %s %s\", $3, $2, $5}') && "
+                "echo UPTIME: $(uptime | sed 's/.*up //; s/, [0-9]* user.*//')"
+            )
         else:
             cmd = (
                 "echo CPU: $(top -bn1 | grep 'Cpu(s)' | awk '{print $2 + $4}') && "

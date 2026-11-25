@@ -154,8 +154,16 @@ def test_docker_env_builder_all_combinations():
     env1 = build_env_content(True, False, False, {"MELODI_CONTAINER_NAME": "melodi_app", "MELODI_PORT": 5050})
     assert "MELODI_CONTAINER_NAME=melodi_app" in env1
     assert "MELODI_PORT=5050" in env1
+    assert "MELODI_NETWORK=" not in env1
     assert "DB_PASSWORD" not in env1
     assert "REDIS_PASSWORD" not in env1
+
+    # Avec MELODI_NETWORK personnalisé
+    env1_net = build_env_content(
+        True, False, False,
+        {"MELODI_NETWORK": "custom_melodi_net", "MELODI_CONTAINER_NAME": "melodi_app", "MELODI_PORT": 5050},
+    )
+    assert "MELODI_NETWORK=custom_melodi_net" in env1_net
 
     # 2. MELODI + PostgreSQL
     assert selected_compose_files(True, True, False) == ["docker-compose-postgres.yml", "docker-compose.yml"]
@@ -311,11 +319,18 @@ def test_wizard_adaptive_forms_native_and_docker(qtbot, tmp_path):
     wiz.docker_redis_password_edit.setText("super_redis_pwd")
     assert wiz.next_btn.isEnabled() is True
 
+    # Validation MELODI_NETWORK optionnel
+    wiz.docker_network_edit.setText("bad network!")
+    assert wiz.next_btn.isEnabled() is False
+    wiz.docker_network_edit.setText("melodi_shared_net")
+    assert wiz.next_btn.isEnabled() is True
+
     # Récapitulatif Docker ne doit pas exposer les mots de passe
     wiz._go_next()
     assert wiz._step == 3
     summary = wiz.summary_label.text()
     assert "Docker Compose" in summary
+    assert "melodi_shared_net" in summary
     assert "super_pg_pwd" not in summary
     assert "super_redis_pwd" not in summary
 
@@ -330,6 +345,12 @@ def test_services_and_dashboard_show_docker_and_redis(qtbot, tmp_path):
         docker_compose_file="docker-compose.yml",
     )
     im.add_or_update_instance(
+        "local", "PostgreSQL (melodi_postgres)", 5488, "/opt/melodi",
+        service_name="melodi_postgres", kind="postgresql",
+        deployment_mode="docker", container_name="melodi_postgres",
+        docker_compose_file="docker-compose-postgres.yml",
+    )
+    im.add_or_update_instance(
         "local", "Redis (melodi_redis)", 6390, "/opt/melodi",
         service_name="melodi_redis", kind="redis",
         deployment_mode="docker", container_name="melodi_redis",
@@ -342,6 +363,14 @@ def test_services_and_dashboard_show_docker_and_redis(qtbot, tmp_path):
 
     assert "melodi" in win.pages["services"]._cards
     assert win.pages["services"]._cards["melodi"]["meta"]["deployment_mode"] == "docker"
+    # Les instances Docker ET les services natifs de l'hôte doivent tous apparaître
+    assert "postgresql" in win.pages["services"]._cards
+    assert "melodi_postgres" in win.pages["services"]._cards
+    assert "redis-server" in win.pages["services"]._cards
     assert "melodi_redis" in win.pages["services"]._cards
     assert win.pages["services"]._cards["melodi_redis"]["meta"]["deployment_mode"] == "docker"
+
+    assert "postgresql" in win.pages["dashboard"]._service_rows
+    assert "melodi_postgres" in win.pages["dashboard"]._service_rows
+    assert "redis-server" in win.pages["dashboard"]._service_rows
     assert "melodi_redis" in win.pages["dashboard"]._service_rows

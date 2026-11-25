@@ -37,6 +37,12 @@ def build_env_content(
     cfg = env_config or {}
     lines: List[str] = ["# Généré automatiquement par MELODI Control Center"]
 
+    network_name = _clean_env_val(cfg.get("MELODI_NETWORK") or "")
+    if network_name:
+        lines.append("")
+        lines.append("# Réseau Docker partagé")
+        lines.append(f"MELODI_NETWORK={network_name}")
+
     if install_melodi:
         lines.append("")
         lines.append("# Application MELODI ERP")
@@ -125,6 +131,11 @@ class DockerComposeInstaller(BaseInstaller):
             return code == 0, stderr.strip()
 
         env_path = os.path.join(app_dir, ".env")
+        if await executor.is_macos():
+            cmd = f"printf '%s' {shlex.quote(b64)} | base64 -D > {shlex.quote(env_path)} && chmod 600 {shlex.quote(env_path)}"
+            code, _, stderr = await executor.run(cmd, on_output=on_output)
+            return code == 0, stderr.strip()
+
         cmd = f"printf '%s' {shlex.quote(b64)} | base64 -d | tee {shlex.quote(env_path)} > /dev/null && chmod 600 {shlex.quote(env_path)}"
         code, _, stderr = await executor.run_sudo(cmd, on_output=on_output)
         return code == 0, stderr.strip()

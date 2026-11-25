@@ -14,6 +14,26 @@ def get_project_root() -> str:
     current_dir = os.path.dirname(os.path.abspath(__file__))
     return os.path.abspath(os.path.join(current_dir, "..", ".."))
 
+def get_user_config_dir() -> str:
+    """
+    Retourne le dossier de configuration persistant :
+    - En mode exécutable compilé (PyInstaller) :
+      * macOS   : ~/Library/Application Support/MELODI Launcher
+      * Windows : %APPDATA%\\MELODI Launcher
+      * Linux   : $XDG_CONFIG_HOME/melodi-launcher (ou ~/.config/melodi-launcher)
+    - En mode développement : <project_root>/config
+    """
+    if getattr(sys, "frozen", False):
+        if sys.platform == "darwin":
+            return os.path.join(os.path.expanduser("~"), "Library", "Application Support", "MELODI Launcher")
+        if os.name == "nt":
+            base = os.environ.get("APPDATA") or os.path.expanduser("~")
+            return os.path.join(base, "MELODI Launcher")
+        base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+        return os.path.join(base, "melodi-launcher")
+    return os.path.join(get_project_root(), "config")
+
+
 def resource_path(relative_path: str) -> str:
     """
     Retourne le chemin absolu vers une ressource (templates, static, etc.),

@@ -1,6 +1,7 @@
 """
-SystemdManager: Cross-platform service management (systemd on Linux, Services/ScheduledTasks on Windows).
-Supports multiple MELODI ERP instances (melodi, melodi-<slug>) and PostgreSQL.
+SystemdManager: Cross-platform service management
+(systemd on Linux, Services/ScheduledTasks on Windows, launchd/Homebrew services on macOS).
+Supports multiple MELODI ERP instances (melodi, melodi-<slug>), PostgreSQL, and Redis.
 """
 
 import shlex
@@ -25,6 +26,27 @@ class SystemdManager:
         return service_name
 
     @staticmethod
+    def _macos_label(service_name: str) -> str:
+        return f"com.melodi.{service_name}"
+
+    @staticmethod
+    def _macos_plist_path(service_name: str) -> str:
+        return f"$HOME/Library/LaunchAgents/com.melodi.{service_name}.plist"
+
+    @staticmethod
+    async def _macos_brew_service(executor: Executor, service_name: str) -> Optional[str]:
+        """Résout le nom du service Homebrew pour les services par défaut macOS (postgresql, redis-server)."""
+        low = service_name.lower()
+        if low == "postgresql":
+            code, out, _ = await executor.run("brew services list 2>/dev/null | awk '/^postgresql/{print $1; exit}'", timeout=8.0)
+            if code == 0 and out.strip():
+                return out.strip()
+            return "postgresql@16"
+        if low in ("redis", "redis-server"):
+            return "redis"
+        return None
+
+    @staticmethod
     async def _is_active_raw(executor: Executor, service_name: str) -> tuple[int, bool]:
         """Retourne (exit_code, is_active) avec timeout pour détecter les hôtes injoignables."""
         if await executor.is_windows():
@@ -46,6 +68,21 @@ class SystemdManager:
                 )
             code, stdout, _ = await executor.run(cmd, timeout=8.0)
             return code, (code == 0 and stdout.strip().lower() == "active")
+
+        if await executor.is_macos():
+            brew_svc = await SystemdManager._macos_brew_service(executor, service_name)
+            if brew_svc:
+                code, stdout, _ = await executor.run(
+                    f"brew services list 2>/dev/null | awk '$1==\"{brew_svc}\"{{print $2; exit}}'",
+                    timeout=8.0,
+                )
+                return code, (code == 0 and stdout.strip().lower() == "started")
+            label = SystemdManager._macos_label(service_name)
+            code, stdout, _ = await executor.run(
+                f"launchctl list {shlex.quote(label)} 2>/dev/null | grep -q '\"PID\"' && echo active || echo inactive",
+                timeout=8.0,
+            )
+            return code, (code == 0 and stdout.strip() == "active")
 
         code, stdout, _ = await executor.run(f"systemctl is-active {shlex.quote(service_name)}", timeout=8.0)
         return code, (code == 0 and stdout.strip() == "active")
@@ -77,6 +114,18 @@ class SystemdManager:
                 )
             code, stdout, _ = await executor.run(cmd, timeout=8.0)
             return code, (code == 0 and stdout.strip().lower() == "yes")
+
+        if await executor.is_macos():
+            brew_svc = await SystemdManager._macos_brew_service(executor, service_name)
+            if brew_svc:
+                code, stdout, _ = await executor.run(
+                    f"brew list --formula {shlex.quote(brew_svc)} >/dev/null 2>&1 && echo yes || echo no",
+                    timeout=8.0,
+                )
+                return code, (code == 0 and stdout.strip() == "yes")
+            plist = SystemdManager._macos_plist_path(service_name)
+            code, stdout, _ = await executor.run(f'test -f "{plist}" && echo yes || echo no', timeout=8.0)
+            return code, (code == 0 and stdout.strip() == "yes")
 
         code, stdout, _ = await executor.run(
             f"systemctl list-unit-files {shlex.quote(service_name)}.service",
@@ -123,6 +172,18 @@ class SystemdManager:
                 "message": t("systemd.started", name=service_name) if code == 0 else t("systemd.start_failed", name=service_name, error=stderr.strip())
             }
 
+        if await executor.is_macos():
+            brew_svc = await SystemdManager._macos_brew_service(executor, service_name)
+            if brew_svc:
+                code, _, stderr = await executor.run(f"brew services start {shlex.quote(brew_svc)}", on_output=on_output)
+            else:
+                plist = SystemdManager._macos_plist_path(service_name)
+                code, _, stderr = await executor.run(f'launchctl load -w "{plist}"', on_output=on_output)
+            return {
+                "success": code == 0,
+                "message": t("systemd.started", name=service_name) if code == 0 else t("systemd.start_failed", name=service_name, error=stderr.strip())
+            }
+
         code, _, stderr = await executor.run_sudo(f"systemctl start {service_name}", on_output=on_output)
         return {
             "success": code == 0,
@@ -144,6 +205,18 @@ class SystemdManager:
                 pat = await SystemdManager._win_service_pattern(service_name)
                 cmd = f'powershell -NoProfile -Command "Get-Service -Name \'{pat}\' | Stop-Service -Force"'
             code, _, stderr = await executor.run(cmd, on_output=on_output)
+            return {
+                "success": code == 0,
+                "message": t("systemd.stopped", name=service_name) if code == 0 else t("systemd.stop_failed", name=service_name, error=stderr.strip())
+            }
+
+        if await executor.is_macos():
+            brew_svc = await SystemdManager._macos_brew_service(executor, service_name)
+            if brew_svc:
+                code, _, stderr = await executor.run(f"brew services stop {shlex.quote(brew_svc)}", on_output=on_output)
+            else:
+                plist = SystemdManager._macos_plist_path(service_name)
+                code, _, stderr = await executor.run(f'launchctl unload -w "{plist}"', on_output=on_output)
             return {
                 "success": code == 0,
                 "message": t("systemd.stopped", name=service_name) if code == 0 else t("systemd.stop_failed", name=service_name, error=stderr.strip())
@@ -174,6 +247,21 @@ class SystemdManager:
                 "message": t("systemd.restarted", name=service_name) if code == 0 else t("systemd.restart_failed", name=service_name, error=stderr.strip())
             }
 
+        if await executor.is_macos():
+            brew_svc = await SystemdManager._macos_brew_service(executor, service_name)
+            if brew_svc:
+                code, _, stderr = await executor.run(f"brew services restart {shlex.quote(brew_svc)}", on_output=on_output)
+            else:
+                plist = SystemdManager._macos_plist_path(service_name)
+                code, _, stderr = await executor.run(
+                    f'launchctl unload "{plist}" 2>/dev/null || true; launchctl load -w "{plist}"',
+                    on_output=on_output,
+                )
+            return {
+                "success": code == 0,
+                "message": t("systemd.restarted", name=service_name) if code == 0 else t("systemd.restart_failed", name=service_name, error=stderr.strip())
+            }
+
         code, _, stderr = await executor.run_sudo(f"systemctl restart {service_name}", on_output=on_output)
         return {
             "success": code == 0,
@@ -196,6 +284,21 @@ class SystemdManager:
                 await SystemdManager.stop(executor, service_name, on_output=on_output)
                 cmd = f'sc.exe delete "{service_name}"'
             code, _, stderr = await executor.run(cmd, on_output=on_output)
+            return {
+                "success": code == 0,
+                "message": t("systemd.deleted", name=service_name) if code == 0 else t("systemd.delete_failed", name=service_name, error=stderr.strip())
+            }
+
+        if await executor.is_macos():
+            brew_svc = await SystemdManager._macos_brew_service(executor, service_name)
+            if brew_svc:
+                code, _, stderr = await executor.run(f"brew services stop {shlex.quote(brew_svc)}", on_output=on_output)
+            else:
+                plist = SystemdManager._macos_plist_path(service_name)
+                code, _, stderr = await executor.run(
+                    f'launchctl unload -w "{plist}" 2>/dev/null || true; rm -f "{plist}"',
+                    on_output=on_output,
+                )
             return {
                 "success": code == 0,
                 "message": t("systemd.deleted", name=service_name) if code == 0 else t("systemd.delete_failed", name=service_name, error=stderr.strip())
@@ -238,6 +341,15 @@ class SystemdManager:
                 return stdout.splitlines()
             return [t("systemd.logs_error", name=service_name)]
 
+        if await executor.is_macos():
+            target_log = log_path or f"$HOME/Library/Logs/melodi/{service_name}.log"
+            code, stdout, _ = await executor.run(
+                f'test -f "{target_log}" && tail -n {int(lines)} "{target_log}" || echo "No log file found at {target_log}"'
+            )
+            if code == 0 and stdout.strip():
+                return stdout.splitlines()
+            return [t("systemd.logs_error", name=service_name)]
+
         code, stdout, _ = await executor.run(f"journalctl -u {service_name} -n {lines} --no-pager")
         if code == 0:
             return stdout.splitlines()
@@ -256,6 +368,10 @@ class SystemdManager:
             )
             code, stdout, _ = await executor.run(cmd, timeout=5.0)
             port_in_use = code == 0 and stdout.strip().lower() == "used"
+        elif await executor.is_macos():
+            cmd = f'sh -c "lsof -iTCP:{int(port)} -sTCP:LISTEN -P -n >/dev/null 2>&1 && echo used || echo free"'
+            code, stdout, _ = await executor.run(cmd, timeout=5.0)
+            port_in_use = code == 0 and "used" in stdout.lower()
         else:
             cmd = f'sh -c "ss -tlnH sport = :{int(port)} 2>/dev/null | grep -q . && echo used || echo free"'
             code, stdout, _ = await executor.run(cmd, timeout=5.0)
