@@ -582,3 +582,116 @@ def test_secure_password_generator_and_deployment_json_export(qtbot, tmp_path):
     assert export["postgresql"]["password"] == wiz.docker_db_password_edit.text()
     assert export["redis"]["port"] == 6390
     assert export["redis"]["password"] == wiz.docker_redis_password_edit.text()
+    assert export["application"]["force_rebuild"] is False
+
+
+def test_docker_manager_image_exists_and_compose_build():
+    """Vérifie image_exists, get_compose_images et compose_build --no-cache."""
+    import asyncio
+    from app.system.docker_manager import DockerManager
+
+    executed: list[str] = []
+
+    class _FakeExec:
+        name = "test"
+
+        async def is_windows(self):
+            return False
+
+        async def is_macos(self):
+            return False
+
+        async def run(self, cmd, timeout=30.0, on_output=None):
+            executed.append(cmd)
+            if "docker compose version" in cmd:
+                return 0, "Docker Compose version v2.27.0", ""
+            if "config --images" in cmd:
+                return 0, "byt3lab/melodi:1.0.0\n", ""
+            if "docker image inspect" in cmd:
+                return (0, "", "") if "1.0.0" in cmd else (1, "", "No such image")
+            if " build --no-cache" in cmd:
+                return 0, "Built successfully", ""
+            return 0, "", ""
+
+        async def run_sudo(self, cmd, timeout=30.0, on_output=None):
+            return await self.run(cmd, timeout=timeout, on_output=on_output)
+
+    ex = _FakeExec()
+    assert asyncio.run(DockerManager.image_exists(ex, "byt3lab/melodi:1.0.0")) is True
+    assert asyncio.run(DockerManager.image_exists(ex, "byt3lab/melodi:9.9.9")) is False
+
+    images = asyncio.run(
+        DockerManager.get_compose_images(ex, "/opt/melodi", ["docker-compose.yml"], project_name="melodi")
+    )
+    assert images == ["byt3lab/melodi:1.0.0"]
+
+    res = asyncio.run(
+        DockerManager.compose_build(
+            ex, "/opt/melodi", ["docker-compose.yml"], no_cache=True, services=["melodi"], project_name="melodi"
+        )
+    )
+    assert res["success"] is True
+    assert any("build --no-cache melodi" in c for c in executed)
+
+
+def test_docker_compose_installer_force_rebuild_vs_cached(monkeypatch):
+    """Vérifie que force_rebuild=True reconstruit avec --no-cache même si l'image existe déjà."""
+    import asyncio
+    from app.core.task_manager import TaskProgress
+    from app.installers.docker_compose import DockerComposeInstaller
+    from app.system.docker_manager import DockerManager
+
+    calls: list[tuple[str, dict]] = []
+
+    async def _fake_avail(_ex):
+        return {"available": True, "version": "27.0"}
+
+    async def _fake_verify(_ex, _dir, _files):
+        return True, []
+
+    async def _fake_write_env(_ex, _dir, _content, on_output=None):
+        return True, ""
+
+    async def _fake_images(_ex, _dir, _files, project_name=None):
+        return ["byt3lab/melodi:1.0.0"]
+
+    async def _fake_img_exists(_ex, _ref):
+        return True
+
+    async def _fake_build(_ex, _dir, _files, no_cache=False, services=None, project_name=None, on_output=None):
+        calls.append(("build", {"no_cache": no_cache, "services": services}))
+        return {"success": True, "message": "ok"}
+
+    async def _fake_up(_ex, _dir, _files, build=False, project_name=None, on_output=None):
+        calls.append(("up", {"build": build}))
+        return {"success": True, "message": "ok"}
+
+    monkeypatch.setattr(DockerManager, "is_available", staticmethod(_fake_avail))
+    monkeypatch.setattr(DockerComposeInstaller, "verify_compose_files", staticmethod(_fake_verify))
+    monkeypatch.setattr(DockerComposeInstaller, "write_env_file", staticmethod(_fake_write_env))
+    monkeypatch.setattr(DockerManager, "get_compose_images", staticmethod(_fake_images))
+    monkeypatch.setattr(DockerManager, "image_exists", staticmethod(_fake_img_exists))
+    monkeypatch.setattr(DockerManager, "compose_build", staticmethod(_fake_build))
+    monkeypatch.setattr(DockerManager, "compose_up", staticmethod(_fake_up))
+
+    # 1. force_rebuild=True -> build --no-cache puis up -d (sans --build)
+    task1 = TaskProgress("t1", "Docker", "local")
+    asyncio.run(
+        DockerComposeInstaller().install(
+            object(), task1, app_dir="/opt/melodi", install_melodi=True, force_rebuild=True
+        )
+    )
+    assert not task1.is_failed()
+    assert calls == [("build", {"no_cache": True, "services": ["melodi"]}), ("up", {"build": False})]
+
+    # 2. force_rebuild=False avec image déjà existante -> pas de build, up -d direct
+    calls.clear()
+    task2 = TaskProgress("t2", "Docker", "local")
+    asyncio.run(
+        DockerComposeInstaller().install(
+            object(), task2, app_dir="/opt/melodi", install_melodi=True, force_rebuild=False
+        )
+    )
+    assert not task2.is_failed()
+    assert calls == [("up", {"build": False})]
+

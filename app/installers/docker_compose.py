@@ -162,6 +162,7 @@ class DockerComposeInstaller(BaseInstaller):
         install_melodi: bool = bool(kwargs.get("install_melodi", True))
         install_pg: bool = bool(kwargs.get("install_pg", False))
         install_redis: bool = bool(kwargs.get("install_redis", False))
+        force_rebuild: bool = bool(kwargs.get("force_rebuild", False))
         env_config: Dict[str, Any] = dict(kwargs.get("env_config") or {})
         project_name: str = kwargs.get("project_name") or env_config.get("COMPOSE_PROJECT_NAME") or compose_project_name_from_dir(app_dir)
         env_config["COMPOSE_PROJECT_NAME"] = project_name
@@ -204,9 +205,47 @@ class DockerComposeInstaller(BaseInstaller):
 
         if callable(on_step_done):
             on_step_done("docker_up", "running")
+
+        should_build_on_up = False
+        if install_melodi:
+            melodi_images = await DockerManager.get_compose_images(
+                executor, app_dir, [COMPOSE_FILES["melodi"]], project_name=project_name
+            )
+            target_image = melodi_images[0] if melodi_images else ""
+            image_already_exists = await DockerManager.image_exists(executor, target_image) if target_image else False
+
+            if image_already_exists:
+                task.append_log(t("installer.docker.image_exists_log", image=target_image))
+            elif target_image:
+                task.append_log(t("installer.docker.image_missing_log", image=target_image))
+
+            if force_rebuild:
+                task.update(75, t("installer.docker.rebuilding", image=target_image or "melodi"))
+                build_res = await DockerManager.compose_build(
+                    executor,
+                    app_dir,
+                    [COMPOSE_FILES["melodi"]],
+                    no_cache=True,
+                    services=["melodi"],
+                    project_name=project_name,
+                    on_output=task.append_log,
+                )
+                if not build_res["success"]:
+                    if callable(on_step_done):
+                        on_step_done("docker_up", "error")
+                    task.fail(build_res["message"])
+                    return
+            elif not image_already_exists:
+                should_build_on_up = True
+
         task.update(80, t("installer.docker.starting", files=", ".join(compose_files)))
         res = await DockerManager.compose_up(
-            executor, app_dir, compose_files, project_name=project_name, on_output=task.append_log
+            executor,
+            app_dir,
+            compose_files,
+            build=should_build_on_up,
+            project_name=project_name,
+            on_output=task.append_log,
         )
         if not res["success"]:
             if callable(on_step_done):

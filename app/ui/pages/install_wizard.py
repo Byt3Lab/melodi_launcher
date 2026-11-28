@@ -436,6 +436,14 @@ class InstallWizardPage(QWidget):
         self.docker_melodi_port_spin.setMaximumWidth(140)
         self.docker_melodi_port_spin.valueChanged.connect(self._validate_current_step)
         dm_form.addRow(self.dm_port_lbl, self.docker_melodi_port_spin)
+
+        self.dm_image_status_lbl = QLabel()
+        self.docker_image_status_pill = StatusPill(t("wizard.comp.docker_image_not_checked"), "muted")
+        dm_form.addRow(self.dm_image_status_lbl, self.docker_image_status_pill)
+
+        self.chk_docker_force_rebuild = QCheckBox()
+        self.chk_docker_force_rebuild.setChecked(False)
+        dm_form.addRow("", self.chk_docker_force_rebuild)
         self.docker_env_card.body_layout.addWidget(self.docker_melodi_group)
 
         # Groupe PostgreSQL Docker
@@ -717,6 +725,8 @@ class InstallWizardPage(QWidget):
         self.docker_melodi_group.setTitle(t("wizard.comp.docker_melodi_group"))
         self.dm_container_lbl.setText(t("wizard.comp.docker_container_name"))
         self.dm_port_lbl.setText(t("wizard.comp.docker_melodi_port"))
+        self.dm_image_status_lbl.setText(t("wizard.comp.docker_image_status_label"))
+        self.chk_docker_force_rebuild.setText(t("wizard.comp.docker_force_rebuild"))
 
         self.docker_pg_group.setTitle(t("wizard.comp.docker_pg_group"))
         self.dp_container_lbl.setText(t("wizard.comp.docker_container_name"))
@@ -960,6 +970,18 @@ class InstallWizardPage(QWidget):
                         self._set_avail_pills(t("status.failed"), "danger")
                         self.comp_hint.setText(t("services.err_port_busy", port=port))
                         return False
+
+                if has_melodi:
+                    image_ref = self._detect_source_melodi_image()
+                    img_exists = await DockerManager.image_exists(executor, image_ref)
+                    if img_exists:
+                        self.docker_image_status_pill.set_status(
+                            t("wizard.comp.docker_image_exists", image=image_ref), "warning"
+                        )
+                    else:
+                        self.docker_image_status_pill.set_status(
+                            t("wizard.comp.docker_image_missing", image=image_ref), "muted"
+                        )
 
                 self._set_avail_pills(t("services.docker_available_ok"), "success")
                 return True
@@ -1270,6 +1292,33 @@ class InstallWizardPage(QWidget):
 
         self._validate_current_step()
 
+    def _detect_source_melodi_image(self) -> str:
+        """Extrait le nom:tag de l'image MELODI depuis docker-compose.yml dans la source locale (dossier ou ZIP)."""
+        default_image = "byt3lab/melodi:1.0.0"
+        if not self.rb_folder.isChecked():
+            return default_image
+        src = self.source_edit.text().strip()
+        if not src or not os.path.exists(src):
+            return default_image
+        content = ""
+        try:
+            if os.path.isdir(src):
+                dc_path = os.path.join(src, COMPOSE_FILES["melodi"])
+                if os.path.isfile(dc_path):
+                    with open(dc_path, "r", encoding="utf-8", errors="ignore") as f:
+                        content = f.read()
+            elif src.lower().endswith(".zip"):
+                import zipfile
+                with zipfile.ZipFile(src, "r") as zf:
+                    for name in zf.namelist():
+                        if name.replace("\\", "/").endswith(COMPOSE_FILES["melodi"]):
+                            content = zf.read(name).decode("utf-8", errors="ignore")
+                            break
+        except Exception:
+            return default_image
+        m = re.search(r"^\s*image\s*:\s*([^\s#]+)", content, flags=re.MULTILINE)
+        return m.group(1).strip().strip("\"'") if m else default_image
+
     def _collect_docker_env_config(self) -> dict:
         return {
             "MELODI_NETWORK": self.docker_network_edit.text().strip(),
@@ -1325,6 +1374,7 @@ class InstallWizardPage(QWidget):
                 "container_name": m_container if has_melodi else None,
                 "port": m_port if has_melodi else None,
                 "url": f"http://{public_host}:{m_port}" if has_melodi else None,
+                "force_rebuild": bool(self.chk_docker_force_rebuild.isChecked()) if has_melodi else False,
             }
             pg_info = {
                 "enabled": has_pg,
@@ -1435,6 +1485,8 @@ class InstallWizardPage(QWidget):
             cfg = self._collect_docker_env_config()
             if self.chk_melodi.isChecked():
                 opts.append(f"MELODI ERP ({cfg['MELODI_CONTAINER_NAME']} :{cfg['MELODI_PORT']})")
+                if self.chk_docker_force_rebuild.isChecked():
+                    opts.append(t("wizard.summary.opt_force_rebuild"))
             if self.chk_pg.isChecked():
                 opts.append(f"PostgreSQL ({cfg['POSTGRES_CONTAINER_NAME']} :{cfg['POSTGRES_PORT']}, DB={cfg['DB_NAME']})")
             if self.chk_redis.isChecked():
@@ -1525,6 +1577,8 @@ class InstallWizardPage(QWidget):
         self.native_db_user_edit.setText("melodi")
         self.docker_network_edit.clear()
         self.docker_melodi_container_edit.setText("melodi")
+        self.chk_docker_force_rebuild.setChecked(False)
+        self.docker_image_status_pill.set_status(t("wizard.comp.docker_image_not_checked"), "muted")
         self.docker_pg_container_edit.setText("melodi_postgres")
         self.docker_db_name_edit.setText("melodi")
         self.docker_db_user_edit.setText("melodi")
@@ -1755,6 +1809,7 @@ class InstallWizardPage(QWidget):
                     install_melodi=has_melodi,
                     install_pg=has_pg,
                     install_redis=has_redis,
+                    force_rebuild=self.chk_docker_force_rebuild.isChecked(),
                     env_config=env_cfg,
                     on_step_done=self.checklist.set_state,
                 )

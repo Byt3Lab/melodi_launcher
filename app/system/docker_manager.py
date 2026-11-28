@@ -191,6 +191,85 @@ class DockerManager:
         return [t("docker.logs_error", name=container_name, error=stderr.strip())]
 
     @staticmethod
+    async def image_exists(executor: Executor, image_ref: str) -> bool:
+        """Vérifie si une image Docker (nom:tag) existe déjà localement sur la machine cible."""
+        ref = (image_ref or "").strip()
+        if not ref:
+            return False
+        if await executor.is_windows():
+            cmd = f'docker image inspect "{ref}" >nul 2>&1'
+        else:
+            cmd = f"docker image inspect {shlex.quote(ref)} > /dev/null 2>&1"
+        code, _, _ = await DockerManager._run_docker(executor, cmd, timeout=15.0)
+        return code == 0
+
+    @staticmethod
+    async def get_compose_images(
+        executor: Executor,
+        project_dir: str,
+        compose_files: List[str],
+        project_name: Optional[str] = None,
+    ) -> List[str]:
+        """Retourne la liste des images référencées par les fichiers Docker Compose."""
+        compose_cmd = await DockerManager.get_compose_command(executor)
+        if not compose_cmd or not compose_files:
+            return []
+        if await executor.is_windows():
+            proj_arg = f' -p "{project_name}"' if project_name else ""
+            files_arg = " ".join(f'-f "{f}"' for f in compose_files)
+            cmd = f'cd /d "{project_dir}" && {compose_cmd}{proj_arg} {files_arg} config --images'
+        else:
+            proj_arg = f" -p {shlex.quote(project_name)}" if project_name else ""
+            files_arg = " ".join(f"-f {shlex.quote(f)}" for f in compose_files)
+            cmd = f"cd {shlex.quote(project_dir)} && {compose_cmd}{proj_arg} {files_arg} config --images"
+
+        code, stdout, _ = await DockerManager._run_docker(executor, cmd, timeout=30.0)
+        if code != 0 or not stdout:
+            return []
+        images: List[str] = []
+        for line in stdout.splitlines():
+            item = line.strip()
+            if item and item not in images:
+                images.append(item)
+        return images
+
+    @staticmethod
+    async def compose_build(
+        executor: Executor,
+        project_dir: str,
+        compose_files: List[str],
+        no_cache: bool = False,
+        services: Optional[List[str]] = None,
+        project_name: Optional[str] = None,
+        on_output: Optional[Callable[[str], None]] = None,
+    ) -> Dict[str, Any]:
+        """Construit (ou reconstruit avec --no-cache) les images Docker Compose dans project_dir."""
+        compose_cmd = await DockerManager.get_compose_command(executor)
+        if not compose_cmd:
+            return {"success": False, "message": t("docker.compose_missing")}
+
+        is_win = await executor.is_windows()
+        no_cache_flag = " --no-cache" if no_cache else ""
+        if is_win:
+            proj_arg = f' -p "{project_name}"' if project_name else ""
+            files_arg = " ".join(f'-f "{f}"' for f in compose_files)
+            svc_arg = (" " + " ".join(f'"{s}"' for s in services)) if services else ""
+            cmd = f'cd /d "{project_dir}" && {compose_cmd}{proj_arg} {files_arg} build{no_cache_flag}{svc_arg}'
+        else:
+            proj_arg = f" -p {shlex.quote(project_name)}" if project_name else ""
+            files_arg = " ".join(f"-f {shlex.quote(f)}" for f in compose_files)
+            svc_arg = (" " + " ".join(shlex.quote(s) for s in services)) if services else ""
+            cmd = f"cd {shlex.quote(project_dir)} && {compose_cmd}{proj_arg} {files_arg} build{no_cache_flag}{svc_arg}"
+
+        code, stdout, stderr = await DockerManager._run_docker(executor, cmd, timeout=900.0, on_output=on_output)
+        return {
+            "success": code == 0,
+            "stdout": stdout,
+            "stderr": stderr,
+            "message": t("docker.compose_build_ok") if code == 0 else t("docker.compose_build_failed", error=stderr.strip() or stdout.strip()),
+        }
+
+    @staticmethod
     async def compose_up(
         executor: Executor,
         project_dir: str,
