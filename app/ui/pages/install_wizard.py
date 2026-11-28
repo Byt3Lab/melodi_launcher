@@ -4,8 +4,12 @@ InstallWizardPage: Assistant de déploiement MELODI ERP, PostgreSQL et Redis
 """
 
 import asyncio
+from datetime import datetime, timezone
+import json
 import os
 import re
+import secrets
+import string
 import sys
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QStackedWidget,
@@ -20,7 +24,11 @@ from app.core.instance_manager import (
     slugify_redis_service_name,
 )
 from app.core.task_manager import TaskProgress
-from app.installers.docker_compose import COMPOSE_FILES, DockerComposeInstaller
+from app.installers.docker_compose import (
+    COMPOSE_FILES,
+    DockerComposeInstaller,
+    compose_project_name_from_dir,
+)
 from app.installers.melodi import MelodiInstaller
 from app.installers.postgresql import PostgreSQLInstaller
 from app.installers.redis import RedisInstaller
@@ -49,6 +57,23 @@ BROWSER_RESTRICTED_PORTS = {
     5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6697, 10080,
 }
 
+_SECURE_PWD_SYMBOLS = "@#_-!.+~"
+
+
+def generate_secure_password(length: int = 24) -> str:
+    """Génère un mot de passe cryptographiquement sûr compatible .env / SQL / Redis."""
+    length = max(16, int(length))
+    alphabet = string.ascii_letters + string.digits + _SECURE_PWD_SYMBOLS
+    chars = [
+        secrets.choice(string.ascii_uppercase),
+        secrets.choice(string.ascii_lowercase),
+        secrets.choice(string.digits),
+        secrets.choice(_SECURE_PWD_SYMBOLS),
+    ]
+    chars.extend(secrets.choice(alphabet) for _ in range(length - len(chars)))
+    secrets.SystemRandom().shuffle(chars)
+    return "".join(chars)
+
 
 class InstallWizardPage(QWidget):
     def __init__(self, ctx: AppContext, parent=None):
@@ -56,11 +81,14 @@ class InstallWizardPage(QWidget):
         self.ctx = ctx
         self._step = 0
         self._is_running = False
+        self._install_completed = False
         self._current_task: TaskProgress | None = None
         self._target_state = "not_tested"
         self._docker_checked = False
         self._docker_available = False
         self._docker_version = ""
+        self._last_install_dir = None
+        self._pwd_controls: list[tuple[QLineEdit, QLineEdit, QLabel, QPushButton, QPushButton]] = []
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(28, 24, 28, 20)
@@ -337,6 +365,7 @@ class InstallWizardPage(QWidget):
         self.pg_port_spin.setRange(1024, 65535)
         self.pg_port_spin.setValue(5432)
         self.pg_port_spin.setMaximumWidth(140)
+        self.pg_port_spin.valueChanged.connect(self._validate_current_step)
         npg_form.addRow(self.pg_port_label, self.pg_port_spin)
 
         self.npg_db_name_lbl = QLabel()
@@ -350,10 +379,9 @@ class InstallWizardPage(QWidget):
         npg_form.addRow(self.npg_db_user_lbl, self.native_db_user_edit)
 
         self.npg_db_pwd_lbl = QLabel()
-        self.native_db_password_edit = QLineEdit()
-        self.native_db_password_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.native_db_password_edit.textChanged.connect(self._validate_current_step)
-        npg_form.addRow(self.npg_db_pwd_lbl, self.native_db_password_edit)
+        self.native_db_password_edit, self.native_db_password_confirm_edit, self.native_db_gen_btn = self._add_password_pair(
+            npg_form, self.npg_db_pwd_lbl
+        )
         native_layout.addWidget(self.native_pg_group)
 
         # Groupe Redis natif
@@ -366,13 +394,13 @@ class InstallWizardPage(QWidget):
         self.redis_port_spin.setRange(1024, 65535)
         self.redis_port_spin.setValue(6379)
         self.redis_port_spin.setMaximumWidth(140)
+        self.redis_port_spin.valueChanged.connect(self._validate_current_step)
         nr_form.addRow(self.redis_port_label, self.redis_port_spin)
 
         self.nr_pwd_lbl = QLabel()
-        self.native_redis_password_edit = QLineEdit()
-        self.native_redis_password_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.native_redis_password_edit.textChanged.connect(self._validate_current_step)
-        nr_form.addRow(self.nr_pwd_lbl, self.native_redis_password_edit)
+        self.native_redis_password_edit, self.native_redis_password_confirm_edit, self.native_redis_gen_btn = self._add_password_pair(
+            nr_form, self.nr_pwd_lbl
+        )
         native_layout.addWidget(self.native_redis_group)
 
         comp_card.body_layout.addWidget(self.native_options_widget)
@@ -424,6 +452,7 @@ class InstallWizardPage(QWidget):
         self.docker_pg_port_spin.setRange(1024, 65535)
         self.docker_pg_port_spin.setValue(5432)
         self.docker_pg_port_spin.setMaximumWidth(140)
+        self.docker_pg_port_spin.valueChanged.connect(self._validate_current_step)
         dp_form.addRow(self.dp_port_lbl, self.docker_pg_port_spin)
 
         self.dp_db_name_lbl = QLabel()
@@ -437,10 +466,9 @@ class InstallWizardPage(QWidget):
         dp_form.addRow(self.dp_db_user_lbl, self.docker_db_user_edit)
 
         self.dp_db_pwd_lbl = QLabel()
-        self.docker_db_password_edit = QLineEdit()
-        self.docker_db_password_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.docker_db_password_edit.textChanged.connect(self._validate_current_step)
-        dp_form.addRow(self.dp_db_pwd_lbl, self.docker_db_password_edit)
+        self.docker_db_password_edit, self.docker_db_password_confirm_edit, self.docker_db_gen_btn = self._add_password_pair(
+            dp_form, self.dp_db_pwd_lbl
+        )
         self.docker_env_card.body_layout.addWidget(self.docker_pg_group)
 
         # Groupe Redis Docker
@@ -457,14 +485,24 @@ class InstallWizardPage(QWidget):
         self.docker_redis_port_spin.setRange(1024, 65535)
         self.docker_redis_port_spin.setValue(6379)
         self.docker_redis_port_spin.setMaximumWidth(140)
+        self.docker_redis_port_spin.valueChanged.connect(self._validate_current_step)
         dr_form.addRow(self.dr_port_lbl, self.docker_redis_port_spin)
 
         self.dr_pwd_lbl = QLabel()
-        self.docker_redis_password_edit = QLineEdit()
-        self.docker_redis_password_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.docker_redis_password_edit.textChanged.connect(self._validate_current_step)
-        dr_form.addRow(self.dr_pwd_lbl, self.docker_redis_password_edit)
+        self.docker_redis_password_edit, self.docker_redis_password_confirm_edit, self.docker_redis_gen_btn = self._add_password_pair(
+            dr_form, self.dr_pwd_lbl
+        )
         self.docker_env_card.body_layout.addWidget(self.docker_redis_group)
+
+        docker_avail_row = QHBoxLayout()
+        self.docker_check_avail_btn = QPushButton()
+        self.docker_check_avail_btn.setProperty("variant", "secondary")
+        self.docker_check_avail_btn.clicked.connect(self._on_check_wizard_availability)
+        self.docker_avail_pill = StatusPill(t("status.not_tested"), "muted")
+        docker_avail_row.addWidget(self.docker_check_avail_btn)
+        docker_avail_row.addWidget(self.docker_avail_pill)
+        docker_avail_row.addStretch()
+        self.docker_env_card.body_layout.addLayout(docker_avail_row)
 
         vbox.addWidget(self.docker_env_card)
 
@@ -476,6 +514,53 @@ class InstallWizardPage(QWidget):
         vbox.addStretch()
         scroll.setWidget(page)
         return scroll
+
+    def _add_password_pair(self, form: QFormLayout, pwd_label: QLabel) -> tuple[QLineEdit, QLineEdit, QPushButton]:
+        """Ajoute un champ mot de passe (avec boutons Afficher/Générer) et son champ de confirmation."""
+        pwd_edit = QLineEdit()
+        pwd_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        pwd_edit.textChanged.connect(self._validate_current_step)
+
+        confirm_edit = QLineEdit()
+        confirm_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        confirm_edit.textChanged.connect(self._validate_current_step)
+
+        toggle_btn = QPushButton()
+        toggle_btn.setProperty("variant", "secondary")
+        toggle_btn.setCheckable(True)
+
+        gen_btn = QPushButton()
+        gen_btn.setProperty("variant", "secondary")
+
+        def _toggle_vis(checked: bool):
+            mode = QLineEdit.EchoMode.Normal if checked else QLineEdit.EchoMode.Password
+            pwd_edit.setEchoMode(mode)
+            confirm_edit.setEchoMode(mode)
+            toggle_btn.setText(t("wizard.comp.hide_password") if checked else t("wizard.comp.show_password"))
+
+        def _on_generate():
+            secret = generate_secure_password()
+            pwd_edit.setText(secret)
+            confirm_edit.setText(secret)
+            if not toggle_btn.isChecked():
+                toggle_btn.setChecked(True)
+
+        toggle_btn.toggled.connect(_toggle_vis)
+        gen_btn.clicked.connect(_on_generate)
+
+        row_w = QWidget()
+        row_l = QHBoxLayout(row_w)
+        row_l.setContentsMargins(0, 0, 0, 0)
+        row_l.setSpacing(6)
+        row_l.addWidget(pwd_edit, stretch=1)
+        row_l.addWidget(toggle_btn)
+        row_l.addWidget(gen_btn)
+
+        confirm_lbl = QLabel()
+        form.addRow(pwd_label, row_w)
+        form.addRow(confirm_lbl, confirm_edit)
+        self._pwd_controls.append((pwd_edit, confirm_edit, confirm_lbl, toggle_btn, gen_btn))
+        return pwd_edit, confirm_edit, gen_btn
 
     def _build_step_summary(self) -> QWidget:
         page = QWidget()
@@ -491,6 +576,15 @@ class InstallWizardPage(QWidget):
         self.summary_label.setWordWrap(True)
         self.summary_label.setStyleSheet("font-size: 13px; line-height: 1.6;")
         card.body_layout.addWidget(self.summary_label)
+
+        export_row = QHBoxLayout()
+        self.summary_export_btn = QPushButton()
+        self.summary_export_btn.setProperty("variant", "secondary")
+        self.summary_export_btn.setIcon(load_svg_icon("download", "#94a3b8", 15))
+        self.summary_export_btn.clicked.connect(self._export_deployment_json)
+        export_row.addWidget(self.summary_export_btn)
+        export_row.addStretch()
+        card.body_layout.addLayout(export_row)
 
         vbox.addWidget(card)
         vbox.addStretch()
@@ -531,6 +625,18 @@ class InstallWizardPage(QWidget):
         self.cancel_btn.setProperty("variant", "danger")
         self.cancel_btn.clicked.connect(self._cancel_install)
 
+        self.done_export_btn = QPushButton()
+        self.done_export_btn.setProperty("variant", "secondary")
+        self.done_export_btn.setIcon(load_svg_icon("download", "#94a3b8", 15))
+        self.done_export_btn.setVisible(False)
+        self.done_export_btn.clicked.connect(self._export_deployment_json)
+
+        self.new_install_btn = QPushButton()
+        self.new_install_btn.setProperty("variant", "secondary")
+        self.new_install_btn.setIcon(load_svg_icon("plus", "#94a3b8", 15))
+        self.new_install_btn.setVisible(False)
+        self.new_install_btn.clicked.connect(self.reset_wizard)
+
         self.goto_services_btn = QPushButton()
         self.goto_services_btn.setProperty("variant", "primary")
         self.goto_services_btn.setVisible(False)
@@ -539,6 +645,8 @@ class InstallWizardPage(QWidget):
         ctrl_row.addWidget(self.details_btn)
         ctrl_row.addStretch()
         ctrl_row.addWidget(self.cancel_btn)
+        ctrl_row.addWidget(self.done_export_btn)
+        ctrl_row.addWidget(self.new_install_btn)
         ctrl_row.addWidget(self.goto_services_btn)
         card.body_layout.addLayout(ctrl_row)
 
@@ -577,6 +685,7 @@ class InstallWizardPage(QWidget):
         self.port_label.setText(t("wizard.source.port_label"))
         self.dest_label.setText(t("wizard.source.dest_label"))
         self.check_avail_btn.setText(t("services.check_availability"))
+        self.docker_check_avail_btn.setText(t("services.check_availability"))
 
         self.mode_heading.setText(t("wizard.comp.mode_heading"))
         self.rb_mode_native.setText(t("wizard.comp.mode_native"))
@@ -624,7 +733,15 @@ class InstallWizardPage(QWidget):
         self.docker_redis_password_edit.setPlaceholderText(t("wizard.comp.docker_redis_password_placeholder"))
 
         self.summary_heading.setText(t("wizard.summary.heading"))
+        self.summary_export_btn.setText(t("wizard.export_config_btn"))
+        self.done_export_btn.setText(t("wizard.export_config_btn"))
+        for _, confirm_edit, confirm_lbl, toggle_btn, gen_btn in self._pwd_controls:
+            confirm_lbl.setText(t("wizard.comp.confirm_password"))
+            confirm_edit.setPlaceholderText(t("wizard.comp.confirm_password_placeholder"))
+            toggle_btn.setText(t("wizard.comp.hide_password") if toggle_btn.isChecked() else t("wizard.comp.show_password"))
+            gen_btn.setText(t("wizard.comp.generate_password"))
         self.cancel_btn.setText(t("common.cancel"))
+        self.new_install_btn.setText(t("wizard.progress.new_install"))
         self.goto_services_btn.setText(t("wizard.progress.goto_services"))
         self.details_btn.setText(
             t("wizard.progress.hide_details") if self.detail_logs.isVisible() else t("wizard.progress.show_details")
@@ -703,6 +820,7 @@ class InstallWizardPage(QWidget):
         self._docker_checked = False
         self._docker_available = False
         self._docker_version = ""
+        self._last_install_dir = None
         self.rb_mode_native.setChecked(True)
         self.rb_mode_docker.setEnabled(False)
         self._render_target_pill()
@@ -778,31 +896,133 @@ class InstallWizardPage(QWidget):
     async def _on_check_wizard_availability(self):
         await self._check_target_availability()
 
+    def _set_avail_pills(self, text: str, kind: str) -> None:
+        self.avail_pill.set_status(text, kind)
+        self.docker_avail_pill.set_status(text, kind)
+
     async def _check_target_availability(self) -> bool:
-        svc = self.service_name_edit.text().strip() or slugify_service_name(self.instance_name_edit.text())
-        port = self.port_spin.value()
-        if not re.match(r"^[a-z0-9][a-z0-9_-]*$", svc):
-            self.avail_pill.set_status(t("status.error"), "danger")
-            self.comp_hint.setText(t("services.err_invalid_name"))
+        """Vérifie la disponibilité des ports et noms de services/conteneurs pour tous les composants sélectionnés."""
+        is_docker = self.rb_mode_docker.isChecked()
+        has_melodi = self.chk_melodi.isChecked()
+        has_pg = self.chk_pg.isChecked()
+        has_redis = self.chk_redis.isChecked()
+
+        if not (has_melodi or has_pg or has_redis):
+            self.comp_hint.setText(t("wizard.comp.hint_no_component"))
             return False
 
         self.check_avail_btn.setEnabled(False)
-        self.avail_pill.set_status(t("services.checking_availability"), "warning")
+        self.docker_check_avail_btn.setEnabled(False)
+        self._set_avail_pills(t("services.checking_availability"), "warning")
+        self.comp_hint.setText("")
+
         try:
-            avail = await SystemdManager.check_availability(self.ctx.executor, svc, port)
-            if not avail["service_available"]:
-                self.avail_pill.set_status(t("status.failed"), "danger")
-                self.comp_hint.setText(t("services.err_service_exists", name=svc))
-                return False
-            if not avail["port_available"]:
-                self.avail_pill.set_status(t("status.failed"), "danger")
-                self.comp_hint.setText(t("services.err_port_busy", port=port))
-                return False
-            self.avail_pill.set_status(t("services.available_ok"), "success")
-            self.comp_hint.setText("")
+            executor = self.ctx.executor
+            if is_docker:
+                dest_dir = self.dest_edit.text().strip() or "/opt/melodi"
+                project_name = compose_project_name_from_dir(dest_dir)
+                if await DockerManager.project_exists(executor, project_name):
+                    self._set_avail_pills(t("status.failed"), "danger")
+                    self.comp_hint.setText(t("services.err_docker_project_exists", name=project_name))
+                    return False
+
+                targets = []
+                if has_melodi:
+                    targets.append((
+                        self.docker_melodi_container_edit.text().strip() or "melodi",
+                        self.docker_melodi_port_spin.value(),
+                    ))
+                if has_pg:
+                    targets.append((
+                        self.docker_pg_container_edit.text().strip() or "melodi_postgres",
+                        self.docker_pg_port_spin.value(),
+                    ))
+                if has_redis:
+                    targets.append((
+                        self.docker_redis_container_edit.text().strip() or "melodi_redis",
+                        self.docker_redis_port_spin.value(),
+                    ))
+
+                seen_ports: set[int] = set()
+                for cname, port in targets:
+                    if port in seen_ports:
+                        self._set_avail_pills(t("status.failed"), "danger")
+                        self.comp_hint.setText(t("wizard.comp.hint_duplicate_ports", port=port))
+                        return False
+                    seen_ports.add(port)
+
+                    avail = await DockerManager.check_container_availability(executor, cname, port)
+                    if not avail["service_available"]:
+                        self._set_avail_pills(t("status.failed"), "danger")
+                        self.comp_hint.setText(t("services.err_container_exists", name=cname))
+                        return False
+                    if not avail["port_available"]:
+                        self._set_avail_pills(t("status.failed"), "danger")
+                        self.comp_hint.setText(t("services.err_port_busy", port=port))
+                        return False
+
+                self._set_avail_pills(t("services.docker_available_ok"), "success")
+                return True
+
+            # Mode natif (hôte) : vérifier MELODI, PostgreSQL et/ou Redis
+            seen_ports = set()
+            if has_melodi:
+                svc = self.service_name_edit.text().strip() or slugify_service_name(self.instance_name_edit.text())
+                port = self.port_spin.value()
+                if not re.match(r"^[a-z0-9][a-z0-9_-]*$", svc):
+                    self._set_avail_pills(t("status.error"), "danger")
+                    self.comp_hint.setText(t("services.err_invalid_name"))
+                    return False
+                seen_ports.add(port)
+                avail = await SystemdManager.check_availability(executor, svc, port)
+                if not avail["service_available"]:
+                    self._set_avail_pills(t("status.failed"), "danger")
+                    self.comp_hint.setText(t("services.err_service_exists", name=svc))
+                    return False
+                if not avail["port_available"]:
+                    self._set_avail_pills(t("status.failed"), "danger")
+                    self.comp_hint.setText(t("services.err_port_busy", port=port))
+                    return False
+
+            if has_pg:
+                pg_port = self.pg_port_spin.value()
+                if pg_port in seen_ports:
+                    self._set_avail_pills(t("status.failed"), "danger")
+                    self.comp_hint.setText(t("wizard.comp.hint_duplicate_ports", port=pg_port))
+                    return False
+                seen_ports.add(pg_port)
+                pg_svc = slugify_pg_service_name(pg_port)
+                if pg_port != 5432 and await SystemdManager.is_installed(executor, pg_svc):
+                    self._set_avail_pills(t("status.failed"), "danger")
+                    self.comp_hint.setText(t("services.err_service_exists", name=pg_svc))
+                    return False
+                if not await SystemdManager.is_port_available(executor, pg_port):
+                    self._set_avail_pills(t("status.failed"), "danger")
+                    self.comp_hint.setText(t("services.err_port_busy", port=pg_port))
+                    return False
+
+            if has_redis:
+                redis_port = self.redis_port_spin.value()
+                if redis_port in seen_ports:
+                    self._set_avail_pills(t("status.failed"), "danger")
+                    self.comp_hint.setText(t("wizard.comp.hint_duplicate_ports", port=redis_port))
+                    return False
+                seen_ports.add(redis_port)
+                redis_svc = slugify_redis_service_name(redis_port)
+                if redis_port != 6379 and await SystemdManager.is_installed(executor, redis_svc):
+                    self._set_avail_pills(t("status.failed"), "danger")
+                    self.comp_hint.setText(t("services.err_service_exists", name=redis_svc))
+                    return False
+                if not await SystemdManager.is_port_available(executor, redis_port):
+                    self._set_avail_pills(t("status.failed"), "danger")
+                    self.comp_hint.setText(t("services.err_port_busy", port=redis_port))
+                    return False
+
+            self._set_avail_pills(t("services.available_ok"), "success")
             return True
         finally:
             self.check_avail_btn.setEnabled(True)
+            self.docker_check_avail_btn.setEnabled(True)
 
     def _on_target_combo_changed(self, idx: int):
         if idx >= 0:
@@ -901,47 +1121,107 @@ class InstallWizardPage(QWidget):
             elif self.rb_mode_docker.isChecked():
                 cname_pat = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
                 net_val = self.docker_network_edit.text().strip()
+                m_cname = self.docker_melodi_container_edit.text().strip()
+                pg_cname = self.docker_pg_container_edit.text().strip()
+                r_cname = self.docker_redis_container_edit.text().strip()
+                m_port = self.docker_melodi_port_spin.value()
+                pg_port = self.docker_pg_port_spin.value()
+                r_port = self.docker_redis_port_spin.value()
+                selected_ports: list[int] = []
+                if has_melodi:
+                    selected_ports.append(m_port)
+                if has_pg:
+                    selected_ports.append(pg_port)
+                if has_redis:
+                    selected_ports.append(r_port)
+
                 if net_val and not cname_pat.match(net_val):
                     self.comp_hint.setText(t("wizard.comp.hint_network_name"))
                     valid = False
-                elif has_melodi and not cname_pat.match(self.docker_melodi_container_edit.text().strip()):
+                elif has_melodi and not cname_pat.match(m_cname):
                     self.comp_hint.setText(t("wizard.comp.hint_container_name"))
                     valid = False
-                elif has_pg and not cname_pat.match(self.docker_pg_container_edit.text().strip()):
+                elif has_pg and not cname_pat.match(pg_cname):
                     self.comp_hint.setText(t("wizard.comp.hint_container_name"))
                     valid = False
-                elif has_redis and not cname_pat.match(self.docker_redis_container_edit.text().strip()):
+                elif has_redis and not cname_pat.match(r_cname):
                     self.comp_hint.setText(t("wizard.comp.hint_container_name"))
                     valid = False
-                elif has_melodi and self.docker_melodi_port_spin.value() in BROWSER_RESTRICTED_PORTS:
-                    self.comp_hint.setText(t("wizard.source.hint_port_restricted", port=self.docker_melodi_port_spin.value()))
+                elif len(selected_ports) != len(set(selected_ports)):
+                    dup = next(p for p in selected_ports if selected_ports.count(p) > 1)
+                    self.comp_hint.setText(t("wizard.comp.hint_duplicate_ports", port=dup))
+                    valid = False
+                elif has_melodi and m_port in BROWSER_RESTRICTED_PORTS:
+                    self.comp_hint.setText(t("wizard.source.hint_port_restricted", port=m_port))
                     valid = False
                 elif has_melodi and self.ctx.instance_manager.is_port_used(
-                    self.ctx.current_server_id,
-                    self.docker_melodi_port_spin.value(),
-                    exclude_service_name=self.docker_melodi_container_edit.text().strip(),
-                    kind="melodi",
+                    self.ctx.current_server_id, m_port, exclude_service_name=m_cname, kind="melodi"
                 ):
-                    self.comp_hint.setText(t("wizard.source.hint_port_used", port=self.docker_melodi_port_spin.value()))
+                    self.comp_hint.setText(t("wizard.source.hint_port_used", port=m_port))
+                    valid = False
+                elif has_pg and self.ctx.instance_manager.is_port_used(
+                    self.ctx.current_server_id, pg_port, exclude_service_name=pg_cname, kind="postgresql"
+                ):
+                    self.comp_hint.setText(t("wizard.source.hint_pg_port_used", port=pg_port))
+                    valid = False
+                elif has_redis and self.ctx.instance_manager.is_port_used(
+                    self.ctx.current_server_id, r_port, exclude_service_name=r_cname, kind="redis"
+                ):
+                    self.comp_hint.setText(t("wizard.source.hint_port_used", port=r_port))
                     valid = False
                 elif has_pg and not self.docker_db_password_edit.text().strip():
                     self.comp_hint.setText(t("wizard.comp.hint_db_password"))
                     valid = False
+                elif has_pg and self.docker_db_password_edit.text() != self.docker_db_password_confirm_edit.text():
+                    self.comp_hint.setText(t("wizard.comp.hint_db_password_mismatch"))
+                    valid = False
                 elif has_redis and not self.docker_redis_password_edit.text().strip():
                     self.comp_hint.setText(t("wizard.comp.hint_redis_password"))
                     valid = False
+                elif has_redis and self.docker_redis_password_edit.text() != self.docker_redis_password_confirm_edit.text():
+                    self.comp_hint.setText(t("wizard.comp.hint_redis_password_mismatch"))
+                    valid = False
             else:
+                m_port = self.port_spin.value()
+                pg_port = self.pg_port_spin.value()
+                r_port = self.redis_port_spin.value()
+                selected_ports = []
                 if has_melodi:
+                    selected_ports.append(m_port)
+                if has_pg:
+                    selected_ports.append(pg_port)
+                if has_redis:
+                    selected_ports.append(r_port)
+
+                if len(selected_ports) != len(set(selected_ports)):
+                    dup = next(p for p in selected_ports if selected_ports.count(p) > 1)
+                    self.comp_hint.setText(t("wizard.comp.hint_duplicate_ports", port=dup))
+                    valid = False
+
+                if valid and has_melodi:
                     svc = self.service_name_edit.text().strip() or slugify_service_name(self.instance_name_edit.text())
-                    port = self.port_spin.value()
                     if not re.match(r"^[a-z0-9][a-z0-9_-]*$", svc):
                         self.comp_hint.setText(t("services.err_invalid_name"))
                         valid = False
-                    elif port in BROWSER_RESTRICTED_PORTS:
-                        self.comp_hint.setText(t("wizard.source.hint_port_restricted", port=port))
+                    elif m_port in BROWSER_RESTRICTED_PORTS:
+                        self.comp_hint.setText(t("wizard.source.hint_port_restricted", port=m_port))
                         valid = False
-                    elif self.ctx.instance_manager.is_port_used(self.ctx.current_server_id, port, exclude_service_name=svc):
-                        self.comp_hint.setText(t("wizard.source.hint_port_used", port=port))
+                    elif self.ctx.instance_manager.is_port_used(self.ctx.current_server_id, m_port, exclude_service_name=svc):
+                        self.comp_hint.setText(t("wizard.source.hint_port_used", port=m_port))
+                        valid = False
+                if valid and has_pg:
+                    pg_svc = slugify_pg_service_name(pg_port)
+                    if self.ctx.instance_manager.is_port_used(
+                        self.ctx.current_server_id, pg_port, exclude_service_name=pg_svc, kind="postgresql"
+                    ):
+                        self.comp_hint.setText(t("wizard.source.hint_pg_port_used", port=pg_port))
+                        valid = False
+                if valid and has_redis:
+                    r_svc = slugify_redis_service_name(r_port)
+                    if self.ctx.instance_manager.is_port_used(
+                        self.ctx.current_server_id, r_port, exclude_service_name=r_svc, kind="redis"
+                    ):
+                        self.comp_hint.setText(t("wizard.source.hint_port_used", port=r_port))
                         valid = False
                 if valid and has_pg:
                     db_name = self.native_db_name_edit.text().strip()
@@ -949,6 +1229,19 @@ class InstallWizardPage(QWidget):
                     ident_pat = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
                     if (db_name and not ident_pat.match(db_name)) or (db_user and not ident_pat.match(db_user)):
                         self.comp_hint.setText(t("wizard.comp.hint_db_identifier"))
+                        valid = False
+                    elif (
+                        (self.native_db_password_edit.text() or self.native_db_password_confirm_edit.text())
+                        and self.native_db_password_edit.text() != self.native_db_password_confirm_edit.text()
+                    ):
+                        self.comp_hint.setText(t("wizard.comp.hint_db_password_mismatch"))
+                        valid = False
+                if valid and has_redis:
+                    if (
+                        (self.native_redis_password_edit.text() or self.native_redis_password_confirm_edit.text())
+                        and self.native_redis_password_edit.text() != self.native_redis_password_confirm_edit.text()
+                    ):
+                        self.comp_hint.setText(t("wizard.comp.hint_redis_password_mismatch"))
                         valid = False
 
         self.next_btn.setEnabled(valid and not self._is_running)
@@ -991,6 +1284,136 @@ class InstallWizardPage(QWidget):
             "REDIS_PORT": self.docker_redis_port_spin.value(),
             "REDIS_PASSWORD": self.docker_redis_password_edit.text().strip(),
         }
+
+    def build_deployment_export_data(self) -> dict:
+        """Construit le dictionnaire JSON complet contenant les infos d'installation et de connexion."""
+        srv = self.ctx.current_server
+        is_ssh = srv.get("type") == "ssh"
+        public_host = srv.get("host", "localhost") if is_ssh else "localhost"
+        is_docker = self.rb_mode_docker.isChecked()
+        has_melodi = self.chk_melodi.isChecked()
+        has_pg = self.chk_pg.isChecked()
+        has_redis = self.chk_redis.isChecked()
+
+        inst_name = self.instance_name_edit.text().strip() or "MELODI ERP"
+        install_dir = self._last_install_dir or self.dest_edit.text().strip() or "/opt/melodi"
+
+        server_info = {
+            "id": srv.get("id", "local"),
+            "name": srv.get("name", t("common.localhost")),
+            "type": srv.get("type", "local"),
+            "host": public_host,
+        }
+        if is_ssh:
+            server_info["ssh_port"] = int(srv.get("port", 22))
+            server_info["username"] = srv.get("username", "")
+
+        if is_docker:
+            cfg = self._collect_docker_env_config()
+            project_name = compose_project_name_from_dir(install_dir)
+            m_container = cfg["MELODI_CONTAINER_NAME"]
+            m_port = int(cfg["MELODI_PORT"])
+            network_name = cfg.get("MELODI_NETWORK") or f"{m_container}_net"
+
+            app_info = {
+                "enabled": has_melodi,
+                "name": inst_name,
+                "deployment_mode": "docker",
+                "install_dir": install_dir,
+                "docker_project_name": project_name,
+                "docker_network": network_name,
+                "container_name": m_container if has_melodi else None,
+                "port": m_port if has_melodi else None,
+                "url": f"http://{public_host}:{m_port}" if has_melodi else None,
+            }
+            pg_info = {
+                "enabled": has_pg,
+                "container_name": cfg["POSTGRES_CONTAINER_NAME"] if has_pg else None,
+                "host": cfg["POSTGRES_CONTAINER_NAME"] if has_pg else None,
+                "internal_port": 5432 if has_pg else None,
+                "external_host": "127.0.0.1" if has_pg else None,
+                "port": int(cfg["POSTGRES_PORT"]) if has_pg else None,
+                "database": cfg["DB_NAME"] if has_pg else None,
+                "username": cfg["DB_USER"] if has_pg else None,
+                "password": cfg["DB_PASSWORD"] if has_pg else None,
+            }
+            redis_info = {
+                "enabled": has_redis,
+                "container_name": cfg["REDIS_CONTAINER_NAME"] if has_redis else None,
+                "host": cfg["REDIS_CONTAINER_NAME"] if has_redis else None,
+                "internal_port": 6379 if has_redis else None,
+                "external_host": "127.0.0.1" if has_redis else None,
+                "port": int(cfg["REDIS_PORT"]) if has_redis else None,
+                "password": cfg["REDIS_PASSWORD"] if has_redis else None,
+            }
+        else:
+            svc_name = self.service_name_edit.text().strip() or slugify_service_name(inst_name)
+            m_port = self.port_spin.value()
+            pg_port = self.pg_port_spin.value()
+            redis_port = self.redis_port_spin.value()
+
+            app_info = {
+                "enabled": has_melodi,
+                "name": inst_name,
+                "deployment_mode": "native",
+                "install_dir": install_dir,
+                "service_name": svc_name if has_melodi else None,
+                "port": m_port if has_melodi else None,
+                "url": f"http://{public_host}:{m_port}" if has_melodi else None,
+                "use_venv": self.chk_venv.isChecked() if has_melodi else None,
+                "create_service": self.chk_service.isChecked() if has_melodi else None,
+            }
+            pg_info = {
+                "enabled": has_pg,
+                "service_name": slugify_pg_service_name(pg_port) if has_pg else None,
+                "host": "127.0.0.1" if has_pg else None,
+                "port": pg_port if has_pg else None,
+                "database": (self.native_db_name_edit.text().strip() or "melodi") if has_pg else None,
+                "username": (self.native_db_user_edit.text().strip() or "melodi") if has_pg else None,
+                "password": (self.native_db_password_edit.text().strip() or None) if has_pg else None,
+            }
+            redis_info = {
+                "enabled": has_redis,
+                "service_name": slugify_redis_service_name(redis_port) if has_redis else None,
+                "host": "127.0.0.1" if has_redis else None,
+                "port": redis_port if has_redis else None,
+                "password": (self.native_redis_password_edit.text().strip() or None) if has_redis else None,
+            }
+
+        return {
+            "exported_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "server": server_info,
+            "application": app_info,
+            "postgresql": pg_info,
+            "redis": redis_info,
+        }
+
+    def _export_deployment_json(self) -> None:
+        """Télécharge/enregistre un fichier JSON contenant toutes les infos de déploiement et connexion."""
+        data = self.build_deployment_export_data()
+        slug = slugify_service_name(data["application"].get("name") or "melodi")
+        default_name = f"{slug}-deployment.json"
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            t("wizard.export_config_title"),
+            default_name,
+            t("wizard.export_config_filter"),
+        )
+        if not path:
+            return
+        if not path.lower().endswith(".json"):
+            path += ".json"
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, ensure_ascii=False)
+            if os.name != "nt":
+                try:
+                    os.chmod(path, 0o600)
+                except OSError:
+                    pass
+            self.ctx.show_toast(t("wizard.export_config_saved", path=path), "success")
+        except Exception as exc:
+            self.ctx.show_toast(t("wizard.export_config_failed", error=exc), "error")
 
     def _populate_summary(self):
         srv = self.ctx.current_server
@@ -1049,6 +1472,92 @@ class InstallWizardPage(QWidget):
             )
         )
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._install_completed and not self._is_running:
+            self.reset_wizard()
+
+    def reset_wizard(self) -> None:
+        """Réinitialise complètement l'assistant pour préparer une nouvelle installation."""
+        self._step = 0
+        self._is_running = False
+        self._install_completed = False
+        self._current_task = None
+        self._last_install_dir = None
+        self._target_state = "not_tested"
+        self._docker_checked = False
+        self._docker_available = False
+        self._docker_version = ""
+
+        # Étape 0 : Cible
+        self._refresh_target_combo()
+        self._render_target_pill()
+
+        # Étape 1 : Source & instance
+        self.rb_folder.setChecked(True)
+        self._on_source_changed()
+        self.source_edit.clear()
+        self.url_edit.clear()
+        self.source_hint.setText("")
+
+        default_dir = "C:\\melodi" if os.name == "nt" else ("~/melodi" if sys.platform == "darwin" else "/opt/melodi")
+        for widget, val in (
+            (self.instance_name_edit, "MELODI ERP"),
+            (self.service_name_edit, "melodi"),
+            (self.dest_edit, default_dir),
+        ):
+            widget.blockSignals(True)
+            widget.setText(val)
+            widget.blockSignals(False)
+
+        # Étape 2 : Mode & composants
+        self.rb_mode_native.setChecked(True)
+        self.rb_mode_docker.setEnabled(False)
+        self._render_docker_pill()
+
+        self.chk_melodi.setChecked(True)
+        self.chk_pg.setChecked(True)
+        self.chk_redis.setChecked(False)
+        self.chk_venv.setChecked(True)
+        self.chk_service.setChecked(True)
+
+        self.native_db_name_edit.setText("melodi")
+        self.native_db_user_edit.setText("melodi")
+        self.docker_network_edit.clear()
+        self.docker_melodi_container_edit.setText("melodi")
+        self.docker_pg_container_edit.setText("melodi_postgres")
+        self.docker_db_name_edit.setText("melodi")
+        self.docker_db_user_edit.setText("melodi")
+        self.docker_redis_container_edit.setText("melodi_redis")
+
+        for pwd_edit, confirm_edit, _, toggle_btn, _ in self._pwd_controls:
+            pwd_edit.clear()
+            confirm_edit.clear()
+            toggle_btn.setChecked(False)
+
+        self._set_avail_pills(t("status.not_tested"), "muted")
+        self.comp_hint.setText("")
+        self._suggest_instance_defaults()
+        self._update_options_visibility()
+
+        # Étape 3 & 4 : Résumé & Progression
+        self.summary_label.setText("")
+        self.progress_bar.setValue(0)
+        self.progress_pct.setText("0%")
+        self.progress_title.setText(t("wizard.progress.running"))
+        self.checklist.set_tasks([])
+        self.detail_logs.clear()
+        self.detail_logs.setVisible(False)
+        self.details_btn.setText(t("wizard.progress.show_details"))
+        self.details_btn.setIcon(load_svg_icon("chevron-right", "#94a3b8", 15))
+        self.cancel_btn.setEnabled(True)
+        self.cancel_btn.setVisible(True)
+        self.done_export_btn.setVisible(False)
+        self.new_install_btn.setVisible(False)
+        self.goto_services_btn.setVisible(False)
+
+        self._update_step_ui()
+
     def _go_prev(self):
         if self._step > 0 and not self._is_running:
             self._step -= 1
@@ -1057,7 +1566,7 @@ class InstallWizardPage(QWidget):
     def _go_next(self):
         if not self._validate_current_step():
             return
-        if self._step == 2 and not self.rb_mode_docker.isChecked() and self.chk_melodi.isChecked():
+        if self._step == 2:
             try:
                 loop = asyncio.get_event_loop()
                 if loop.is_running():
@@ -1069,6 +1578,13 @@ class InstallWizardPage(QWidget):
             self._step += 1
             self._update_step_ui()
         elif self._step == 3:
+            try:
+                loop = asyncio.get_event_loop()
+                if loop.is_running():
+                    self._start_after_check()
+                    return
+            except RuntimeError:
+                pass
             self._step = 4
             self._update_step_ui()
             self._start_installation()
@@ -1077,6 +1593,29 @@ class InstallWizardPage(QWidget):
     async def _go_next_after_check(self):
         if await self._check_target_availability():
             self._step += 1
+            self._update_step_ui()
+        else:
+            msg = self.comp_hint.text().strip()
+            if msg:
+                self.ctx.show_toast(msg, "error")
+
+    @asyncSlot()
+    async def _start_after_check(self):
+        """Vérifie une dernière fois la disponibilité des ports (hôte et Docker) avant de lancer l'installation."""
+        self.next_btn.setEnabled(False)
+        ok = False
+        try:
+            ok = await self._check_target_availability()
+        finally:
+            self.next_btn.setEnabled(True)
+        if ok:
+            self._step = 4
+            self._update_step_ui()
+            self._start_installation()
+        else:
+            msg = self.comp_hint.text().strip() or t("services.err_port_busy", port="?")
+            self.ctx.show_toast(msg, "error")
+            self._step = 2
             self._update_step_ui()
 
     def _cancel_install(self):
@@ -1113,7 +1652,10 @@ class InstallWizardPage(QWidget):
     @asyncSlot()
     async def _start_installation(self):
         self._is_running = True
+        self._install_completed = False
         self.goto_services_btn.setVisible(False)
+        self.new_install_btn.setVisible(False)
+        self.done_export_btn.setVisible(False)
         self.cancel_btn.setEnabled(True)
         self.cancel_btn.setVisible(True)
         self.detail_logs.clear()
@@ -1199,13 +1741,17 @@ class InstallWizardPage(QWidget):
                     self.checklist.set_state("melodi", "error")
                     raise RuntimeError(task.error or t("wizard.err.melodi_failed"))
                 self.checklist.set_state("melodi", "success")
+                self._last_install_dir = final_dir
 
                 # 2. Générer .env et lancer les fichiers docker-compose sélectionnés
                 env_cfg = self._collect_docker_env_config()
+                docker_project_name = compose_project_name_from_dir(final_dir)
+                env_cfg["COMPOSE_PROJECT_NAME"] = docker_project_name
                 await DockerComposeInstaller().install(
                     executor,
                     task,
                     app_dir=final_dir,
+                    project_name=docker_project_name,
                     install_melodi=has_melodi,
                     install_pg=has_pg,
                     install_redis=has_redis,
@@ -1229,6 +1775,7 @@ class InstallWizardPage(QWidget):
                         deployment_mode="docker",
                         container_name=pg_c,
                         docker_compose_file=COMPOSE_FILES["postgresql"],
+                        docker_project_name=docker_project_name,
                     )
                 if has_redis:
                     r_c = env_cfg["REDIS_CONTAINER_NAME"]
@@ -1243,6 +1790,7 @@ class InstallWizardPage(QWidget):
                         deployment_mode="docker",
                         container_name=r_c,
                         docker_compose_file=COMPOSE_FILES["redis"],
+                        docker_project_name=docker_project_name,
                     )
                 if has_melodi:
                     m_c = env_cfg["MELODI_CONTAINER_NAME"]
@@ -1261,6 +1809,7 @@ class InstallWizardPage(QWidget):
                         deployment_mode="docker",
                         container_name=m_c,
                         docker_compose_file=COMPOSE_FILES["melodi"],
+                        docker_project_name=docker_project_name,
                     )
             else:
                 pg_port = self.pg_port_spin.value()
@@ -1352,6 +1901,7 @@ class InstallWizardPage(QWidget):
                         self.checklist.set_state("melodi", "error")
                         raise RuntimeError(task.error or t("wizard.err.melodi_failed"))
                     self.checklist.set_state("melodi", "success")
+                    self._last_install_dir = dest_dir
 
                     self.ctx.instance_manager.add_or_update_instance(
                         server_id=self.ctx.current_server_id,
@@ -1369,18 +1919,23 @@ class InstallWizardPage(QWidget):
 
             self.ctx.instances_updated.emit()
 
+            self._install_completed = True
             self.progress_bar.setValue(100)
             self.progress_pct.setText("100%")
             self.progress_title.setText(t("wizard.done_title"))
             self.cancel_btn.setVisible(False)
+            self.done_export_btn.setVisible(True)
+            self.new_install_btn.setVisible(True)
             self.goto_services_btn.setVisible(True)
-            self.back_btn.setVisible(True)
+            self.back_btn.setVisible(False)
             self.ctx.show_toast(t("wizard.done_toast"), "success")
 
         except Exception as exc:
+            self._install_completed = False
             self.progress_title.setText(t("wizard.failed_title", error=exc))
             self.detail_logs.append_line(f"❌ {exc}")
             self.cancel_btn.setVisible(False)
+            self.new_install_btn.setVisible(True)
             self.back_btn.setVisible(True)
             self.ctx.show_toast(t("wizard.failed_toast", error=exc), "error")
         finally:

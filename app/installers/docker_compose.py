@@ -5,6 +5,7 @@ docker-compose existants dans le dossier source MELODI, en générant le fichier
 
 import base64
 import os
+import re
 import shlex
 from typing import Any, Dict, List, Optional
 from app.core.task_manager import TaskProgress
@@ -24,6 +25,16 @@ def _clean_env_val(value: Any) -> str:
     return str(value if value is not None else "").replace("\r", "").replace("\n", "").strip()
 
 
+def compose_project_name_from_dir(app_dir: str) -> str:
+    """Dérive un nom de projet Docker Compose valide à partir du nom du dossier d'installation."""
+    raw = (app_dir or "").replace("\\", "/").rstrip("/")
+    base = os.path.basename(raw) if raw else "melodi"
+    cleaned = re.sub(r"[^a-z0-9_-]+", "_", base.lower()).strip("_-")
+    if not cleaned or not cleaned[0].isalnum():
+        cleaned = f"melodi_{cleaned}" if cleaned else "melodi"
+    return cleaned
+
+
 def build_env_content(
     install_melodi: bool = True,
     install_pg: bool = False,
@@ -36,6 +47,12 @@ def build_env_content(
     """
     cfg = env_config or {}
     lines: List[str] = ["# Généré automatiquement par MELODI Control Center"]
+
+    project_name = _clean_env_val(cfg.get("COMPOSE_PROJECT_NAME") or "")
+    if project_name:
+        lines.append("")
+        lines.append("# Projet Docker Compose (nom du dossier d'installation)")
+        lines.append(f"COMPOSE_PROJECT_NAME={project_name}")
 
     network_name = _clean_env_val(cfg.get("MELODI_NETWORK") or "")
     if network_name:
@@ -145,7 +162,9 @@ class DockerComposeInstaller(BaseInstaller):
         install_melodi: bool = bool(kwargs.get("install_melodi", True))
         install_pg: bool = bool(kwargs.get("install_pg", False))
         install_redis: bool = bool(kwargs.get("install_redis", False))
-        env_config: Dict[str, Any] = kwargs.get("env_config") or {}
+        env_config: Dict[str, Any] = dict(kwargs.get("env_config") or {})
+        project_name: str = kwargs.get("project_name") or env_config.get("COMPOSE_PROJECT_NAME") or compose_project_name_from_dir(app_dir)
+        env_config["COMPOSE_PROJECT_NAME"] = project_name
         on_step_done = kwargs.get("on_step_done")
 
         compose_files = selected_compose_files(install_melodi, install_pg, install_redis)
@@ -186,7 +205,9 @@ class DockerComposeInstaller(BaseInstaller):
         if callable(on_step_done):
             on_step_done("docker_up", "running")
         task.update(80, t("installer.docker.starting", files=", ".join(compose_files)))
-        res = await DockerManager.compose_up(executor, app_dir, compose_files, on_output=task.append_log)
+        res = await DockerManager.compose_up(
+            executor, app_dir, compose_files, project_name=project_name, on_output=task.append_log
+        )
         if not res["success"]:
             if callable(on_step_done):
                 on_step_done("docker_up", "error")

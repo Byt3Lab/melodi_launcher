@@ -322,10 +322,21 @@ class MelodiInstaller(BaseInstaller):
             else:
                 task.append_log(t("installer.melodi.cleanup_warn", error=del_err.strip()))
 
-        # 6. Détection de l'emplacement réel de l'application
+        # 6. Aplatissement si l'archive contient un dossier racine melodi/ (extraction directe dans destination_dir)
         melodi_sub = os.path.join(destination_dir, "melodi")
-        code_sub, _, _ = await executor.run(f"test -d {shlex.quote(melodi_sub)}")
-        final_dir = melodi_sub if code_sub == 0 else destination_dir
+        code_sub, _, _ = await executor.run(
+            f"test -d {shlex.quote(melodi_sub)} && test ! -f {shlex.quote(os.path.join(destination_dir, 'main.py'))}"
+        )
+        if code_sub == 0:
+            flatten_cmd = (
+                f"cp -a {shlex.quote(melodi_sub)}/. {shlex.quote(destination_dir)}/ && "
+                f"rm -rf {shlex.quote(melodi_sub)}"
+            )
+            if await executor.is_macos():
+                await executor.run(flatten_cmd, on_output=task.append_log)
+            else:
+                await executor.run_sudo(flatten_cmd, on_output=task.append_log)
+        final_dir = destination_dir
 
         if kwargs.get("deploy_only") and not task.is_failed():
             task.complete(t("installer.melodi.deploy_done", path=final_dir))
@@ -377,7 +388,12 @@ class MelodiInstaller(BaseInstaller):
                 except OSError:
                     pass
             melodi_sub = os.path.join(destination_dir, "melodi")
-            final_dir = melodi_sub if os.path.isdir(melodi_sub) else destination_dir
+            if os.path.isdir(melodi_sub) and not os.path.isfile(os.path.join(destination_dir, "main.py")):
+                def _flatten_local():
+                    shutil.copytree(melodi_sub, destination_dir, dirs_exist_ok=True)
+                    shutil.rmtree(melodi_sub, ignore_errors=True)
+                await asyncio.to_thread(_flatten_local)
+            final_dir = destination_dir
         else:
             ps_extract = (
                 f'powershell -NoProfile -Command "'
@@ -390,8 +406,14 @@ class MelodiInstaller(BaseInstaller):
                 return None
             if delete_zip:
                 await executor.run(f'powershell -NoProfile -Command "Remove-Item -Force -ErrorAction SilentlyContinue \'{effective_zip}\'"')
-            sub_check, sub_out, _ = await executor.run(f'powershell -NoProfile -Command "Test-Path \'{destination_dir}\\melodi\'"')
-            final_dir = f"{destination_dir}\\melodi" if (sub_check == 0 and sub_out.strip().lower() == "true") else destination_dir
+            ps_flatten = (
+                f'powershell -NoProfile -Command "'
+                f"if ((Test-Path '{destination_dir}\\melodi') -and -not (Test-Path '{destination_dir}\\main.py')) {{ "
+                f"Get-ChildItem -Force '{destination_dir}\\melodi' | Move-Item -Destination '{destination_dir}' -Force; "
+                f"Remove-Item -Recurse -Force '{destination_dir}\\melodi' }}\""
+            )
+            await executor.run(ps_flatten, on_output=task.append_log)
+            final_dir = destination_dir
 
         task.append_log(t("installer.melodi.unzip_ok"))
         if deploy_only and not task.is_failed():

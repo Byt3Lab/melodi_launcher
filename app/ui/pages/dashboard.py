@@ -147,6 +147,7 @@ class DashboardPage(QWidget):
                 "container_name": inst.get("container_name", inst["service_name"]),
                 "install_dir": inst.get("install_dir"),
                 "docker_compose_file": inst.get("docker_compose_file"),
+                "docker_project_name": inst.get("docker_project_name"),
             })
         pg_list = self.ctx.instance_manager.get_pg_instances(self.ctx.current_server_id)
         if not any(pg.get("service_name") == "postgresql" for pg in pg_list):
@@ -422,6 +423,7 @@ class DashboardPage(QWidget):
                         cname,
                         compose_dir=meta.get("install_dir"),
                         compose_file=meta.get("docker_compose_file"),
+                        project_name=meta.get("docker_project_name"),
                         on_output=self.ctx.emit_log,
                     )
             else:

@@ -5,6 +5,7 @@ Tests automatisés de l'interface PySide6 (pytest-qt), du déploiement depuis un
 import json
 import os
 import pytest
+from app.core.instance_manager import InstanceManager
 from app.core.server_manager import ServerManager
 from app.core.task_manager import TaskProgress
 from app.installers.melodi import MelodiInstaller
@@ -16,8 +17,10 @@ from app.ui.main_window import MainWindow
 @pytest.fixture
 def isolated_ctx(tmp_path):
     servers_file = os.path.join(tmp_path, "servers.json")
+    instances_file = os.path.join(tmp_path, "instances.json")
     sm = ServerManager(servers_file)
-    return AppContext(server_manager=sm)
+    im = InstanceManager(instances_file)
+    return AppContext(server_manager=sm, instance_manager=im)
 
 
 def test_main_window_navigation_and_theme(qtbot, isolated_ctx):
@@ -154,3 +157,73 @@ def test_server_change_reloads_all_pages(qtbot, isolated_ctx):
     for key, old_page in old_pages.items():
         assert win.pages[key] is not old_page
     assert win.stack.currentWidget() is win.pages["services"]
+
+
+def test_install_wizard_reset_after_completion(qtbot, isolated_ctx, tmp_path):
+    from PySide6.QtGui import QShowEvent
+
+    win = MainWindow(ctx=isolated_ctx)
+    qtbot.addWidget(win)
+    win.sidebar.select_page("install")
+    wiz = win.pages["install"]
+
+    # Simuler une installation précédente terminée avec des valeurs personnalisées
+    wiz.rb_url.setChecked(True)
+    wiz.url_edit.setText("https://example.com/custom.zip")
+    wiz.instance_name_edit.setText("Custom ERP")
+    wiz.service_name_edit.setText("custom-erp")
+    wiz.dest_edit.setText("/opt/custom-erp")
+    wiz.chk_redis.setChecked(True)
+    wiz.native_db_password_edit.setText("Secret123!")
+    wiz.native_db_password_confirm_edit.setText("Secret123!")
+    wiz._last_install_dir = "/opt/custom-erp"
+    wiz._step = 4
+    wiz._install_completed = True
+    wiz.progress_bar.setValue(100)
+    wiz.progress_pct.setText("100%")
+    wiz.detail_logs.append_line("Old installation log")
+    wiz.checklist.set_tasks([("connect", "wizard.task.connect")])
+    wiz.new_install_btn.setVisible(True)
+    wiz._update_step_ui()
+
+    # Enregistrer une instance sur le port 5000 pour vérifier la suggestion du port suivant
+    isolated_ctx.instance_manager.add_or_update_instance(
+        server_id=isolated_ctx.current_server_id,
+        name="Custom ERP",
+        port=5000,
+        install_dir="/opt/custom-erp",
+        service_name="custom-erp",
+        kind="melodi",
+    )
+
+    # Cliquer sur "Nouvelle installation" réinitialise complètement l'assistant
+    wiz.new_install_btn.click()
+
+    assert wiz._step == 0
+    assert wiz._install_completed is False
+    assert wiz._last_install_dir is None
+    assert wiz.rb_folder.isChecked() is True
+    assert wiz.source_edit.text() == ""
+    assert wiz.url_edit.text() == ""
+    assert wiz.instance_name_edit.text() == "MELODI 5001"
+    assert wiz.service_name_edit.text() == "melodi-5001"
+    assert wiz.port_spin.value() == 5001
+    assert wiz.chk_redis.isChecked() is False
+    assert wiz.native_db_password_edit.text() == ""
+    assert wiz.native_db_password_confirm_edit.text() == ""
+    assert wiz.progress_bar.value() == 0
+    assert wiz.progress_pct.text() == "0%"
+    assert wiz.detail_logs.editor.toPlainText() == ""
+    assert wiz.new_install_btn.isVisible() is False
+
+    # Revenir sur la page "install" après une installation terminée réinitialise automatiquement
+    wiz._step = 4
+    wiz._install_completed = True
+    wiz.source_edit.setText(str(tmp_path))
+    win.sidebar.select_page("services")
+    win.sidebar.select_page("install")
+    wiz.showEvent(QShowEvent())
+
+    assert wiz._step == 0
+    assert wiz._install_completed is False
+    assert wiz.source_edit.text() == ""

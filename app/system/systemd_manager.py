@@ -356,10 +356,8 @@ class SystemdManager:
         return [t("systemd.logs_error", name=service_name)]
 
     @staticmethod
-    async def check_availability(executor: Executor, service_name: str, port: int) -> Dict[str, bool]:
-        """Vérifie si le nom de service et le port TCP sont disponibles sur la machine cible."""
-        service_exists = await SystemdManager.is_installed(executor, service_name)
-
+    async def is_port_available(executor: Executor, port: int) -> bool:
+        """Vérifie si un port TCP est libre sur la machine cible (Windows, macOS ou Linux)."""
         if await executor.is_windows():
             cmd = (
                 f'powershell -NoProfile -Command "'
@@ -377,8 +375,16 @@ class SystemdManager:
             code, stdout, _ = await executor.run(cmd, timeout=5.0)
             port_in_use = code == 0 and "used" in stdout.lower()
 
+        return not port_in_use
+
+    @staticmethod
+    async def check_availability(executor: Executor, service_name: str, port: int) -> Dict[str, bool]:
+        """Vérifie si le nom de service et le port TCP sont disponibles sur la machine cible."""
+        service_exists = await SystemdManager.is_installed(executor, service_name)
+        port_available = await SystemdManager.is_port_available(executor, port)
+
         return {
             "service_available": not service_exists,
-            "port_available": not port_in_use,
-            "available": (not service_exists) and (not port_in_use),
+            "port_available": port_available,
+            "available": (not service_exists) and port_available,
         }

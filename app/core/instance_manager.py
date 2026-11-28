@@ -145,6 +145,7 @@ class InstanceManager:
         deployment_mode: str = "native",
         container_name: Optional[str] = None,
         docker_compose_file: Optional[str] = None,
+        docker_project_name: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Ajoute ou met à jour une installation (MELODI ERP, PostgreSQL ou Redis) sur le serveur donné."""
         if kind == "postgresql":
@@ -183,6 +184,8 @@ class InstanceManager:
             record["container_name"] = container_name or svc
             if docker_compose_file:
                 record["docker_compose_file"] = docker_compose_file
+            if docker_project_name:
+                record["docker_project_name"] = docker_project_name
         if kind == "melodi" and pg_port is not None:
             record["pg_port"] = int(pg_port)
             record["pg_service_name"] = pg_service_name or slugify_pg_service_name(pg_port)

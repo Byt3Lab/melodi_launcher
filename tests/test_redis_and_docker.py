@@ -11,8 +11,10 @@ from app.installers.docker_compose import (
     COMPOSE_FILES,
     DockerComposeInstaller,
     build_env_content,
+    compose_project_name_from_dir,
     selected_compose_files,
 )
+from app.installers.melodi import MelodiInstaller
 from app.installers.postgresql import PostgreSQLInstaller
 from app.installers.redis import RedisInstaller
 from app.remote.executor import Executor
@@ -53,6 +55,8 @@ class DummyDockerExecutor(Executor):
             if self.container_status == "not_installed":
                 return (1, "", "No such object")
             return (0, self.container_status, "")
+        if command.startswith("docker ps -a --filter"):
+            return (0, "", "")
         if command.startswith("test -f "):
             for mf in self.missing_files:
                 if mf in command:
@@ -229,7 +233,7 @@ async def test_docker_manager_and_compose_installer():
     assert not task.is_failed()
     joined = "\n".join(ex.commands)
     assert "chmod 600 /opt/melodi/.env" in joined
-    assert "docker compose -f docker-compose-postgres.yml -f docker-compose-redis.yml -f docker-compose.yml up -d" in joined
+    assert "docker compose -p melodi -f docker-compose-postgres.yml -f docker-compose-redis.yml -f docker-compose.yml up -d" in joined
 
     # Échec propre si un fichier compose manque
     ex_missing = DummyDockerExecutor(docker_available=True, missing_files={"docker-compose-redis.yml"})
@@ -280,7 +284,11 @@ def test_wizard_adaptive_forms_native_and_docker(qtbot, tmp_path):
     assert wiz.next_btn.isEnabled() is False
     wiz.native_db_name_edit.setText("melodi_native")
     wiz.native_db_password_edit.setText("native_pg_pwd")
+    assert wiz.next_btn.isEnabled() is False  # confirmation manquante
+    wiz.native_db_password_confirm_edit.setText("native_pg_pwd")
     wiz.native_redis_password_edit.setText("native_redis_pwd")
+    assert wiz.next_btn.isEnabled() is False  # confirmation Redis manquante
+    wiz.native_redis_password_confirm_edit.setText("native_redis_pwd")
     assert wiz.next_btn.isEnabled() is True
 
     # Simuler Docker disponible sur la machine cible
@@ -305,18 +313,22 @@ def test_wizard_adaptive_forms_native_and_docker(qtbot, tmp_path):
     assert wiz.docker_redis_group.isHidden() is True
     assert wiz.next_btn.isEnabled() is True
 
-    # Cas 2 : MELODI + PostgreSQL -> DB_PASSWORD requis
+    # Cas 2 : MELODI + PostgreSQL -> DB_PASSWORD + confirmation requis
     wiz.chk_pg.setChecked(True)
     assert wiz.docker_pg_group.isHidden() is False
     assert wiz.next_btn.isEnabled() is False
     wiz.docker_db_password_edit.setText("super_pg_pwd")
+    assert wiz.next_btn.isEnabled() is False
+    wiz.docker_db_password_confirm_edit.setText("super_pg_pwd")
     assert wiz.next_btn.isEnabled() is True
 
-    # Cas 3 : MELODI + PostgreSQL + Redis -> REDIS_PASSWORD requis
+    # Cas 3 : MELODI + PostgreSQL + Redis -> REDIS_PASSWORD + confirmation requis
     wiz.chk_redis.setChecked(True)
     assert wiz.docker_redis_group.isHidden() is False
     assert wiz.next_btn.isEnabled() is False
     wiz.docker_redis_password_edit.setText("super_redis_pwd")
+    assert wiz.next_btn.isEnabled() is False
+    wiz.docker_redis_password_confirm_edit.setText("super_redis_pwd")
     assert wiz.next_btn.isEnabled() is True
 
     # Validation MELODI_NETWORK optionnel
@@ -374,3 +386,199 @@ def test_services_and_dashboard_show_docker_and_redis(qtbot, tmp_path):
     assert "melodi_postgres" in win.pages["dashboard"]._service_rows
     assert "redis-server" in win.pages["dashboard"]._service_rows
     assert "melodi_redis" in win.pages["dashboard"]._service_rows
+
+
+@pytest.mark.asyncio
+async def test_wizard_checks_all_ports_native_and_docker(qtbot, tmp_path):
+    class PortBusyExecutor(DummyDockerExecutor):
+        def __init__(self, busy_ports: set[int]):
+            super().__init__(docker_available=True, container_status="not_installed")
+            self.busy_ports = busy_ports
+
+        async def run(self, command: str, timeout=None, on_output=None):
+            self.commands.append(command)
+            if "ss -tlnH sport =" in command:
+                for p in self.busy_ports:
+                    if f":{p} " in command:
+                        return (0, "used\n", "")
+                return (0, "free\n", "")
+            if command.startswith("systemctl list-unit-files"):
+                return (0, "", "")
+            return await super().run(command, timeout=timeout, on_output=on_output)
+
+    sm = ServerManager(os.path.join(tmp_path, "servers.json"))
+    im = InstanceManager(os.path.join(tmp_path, "instances.json"))
+    ex = PortBusyExecutor(busy_ports={5432, 6379})
+    sm._executors["local"] = ex
+
+    ctx = AppContext(server_manager=sm, instance_manager=im)
+    win = MainWindow(ctx=ctx)
+    qtbot.addWidget(win)
+
+    wiz = win.pages["install"]
+    wiz._step = 2
+    wiz._set_docker_availability(True, "v27.3.1")
+    wiz.chk_melodi.setChecked(True)
+    wiz.chk_pg.setChecked(True)
+    wiz.chk_redis.setChecked(True)
+
+    # 1. Mode natif : port PostgreSQL 5432 occupé -> refusé
+    wiz.rb_mode_native.setChecked(True)
+    wiz.port_spin.setValue(5010)
+    wiz.pg_port_spin.setValue(5432)
+    wiz.redis_port_spin.setValue(6380)
+    assert await wiz._check_target_availability() is False
+    assert "5432" in wiz.comp_hint.text()
+
+    # 2. Mode natif : port Redis 6379 occupé -> refusé
+    wiz.pg_port_spin.setValue(5433)
+    wiz.redis_port_spin.setValue(6379)
+    assert await wiz._check_target_availability() is False
+    assert "6379" in wiz.comp_hint.text()
+
+    # 3. Mode natif : tous les ports libres -> OK
+    wiz.redis_port_spin.setValue(6380)
+    assert await wiz._check_target_availability() is True
+
+    # 4. Mode Docker : port Redis 6379 occupé -> refusé
+    wiz.rb_mode_docker.setChecked(True)
+    wiz.docker_melodi_port_spin.setValue(5010)
+    wiz.docker_pg_port_spin.setValue(5433)
+    wiz.docker_redis_port_spin.setValue(6379)
+    wiz.docker_db_password_edit.setText("pg_pwd")
+    wiz.docker_db_password_confirm_edit.setText("pg_pwd")
+    wiz.docker_redis_password_edit.setText("r_pwd")
+    wiz.docker_redis_password_confirm_edit.setText("r_pwd")
+    assert await wiz._check_target_availability() is False
+    assert "6379" in wiz.comp_hint.text()
+
+    # 5. Mode Docker : tous les ports libres -> OK
+    wiz.docker_redis_port_spin.setValue(6380)
+    assert await wiz._check_target_availability() is True
+
+    # 6. Validation synchrone : ports identiques entre deux composants -> bloqué
+    wiz.docker_pg_port_spin.setValue(5010)
+    assert wiz._validate_current_step() is False
+    assert "5010" in wiz.comp_hint.text()
+
+
+@pytest.mark.asyncio
+async def test_docker_project_name_from_dir_and_duplicate_project_block(qtbot, tmp_path):
+    assert compose_project_name_from_dir("/opt/byt3lab_melodi") == "byt3lab_melodi"
+    assert compose_project_name_from_dir("/opt/MELODI-Prod 2/") == "melodi-prod_2"
+    assert compose_project_name_from_dir("C:\\byt3lab_melodi") == "byt3lab_melodi"
+
+    env_txt = build_env_content(True, False, False, {"COMPOSE_PROJECT_NAME": "byt3lab_melodi", "MELODI_PORT": 5005})
+    assert "COMPOSE_PROJECT_NAME=byt3lab_melodi" in env_txt
+
+    class ExistingProjectExecutor(DummyDockerExecutor):
+        async def run(self, command: str, timeout=None, on_output=None):
+            self.commands.append(command)
+            if "label=com.docker.compose.project=byt3lab_melodi" in command:
+                return (0, "byt3lab_melodi_app\n", "")
+            if "label=com.docker.compose.project=" in command:
+                return (0, "", "")
+            if "ss -tlnH sport =" in command:
+                return (0, "free\n", "")
+            return await super().run(command, timeout=timeout, on_output=on_output)
+
+    ex = ExistingProjectExecutor(docker_available=True, container_status="not_installed")
+    assert await DockerManager.project_exists(ex, "byt3lab_melodi") is True
+    assert await DockerManager.project_exists(ex, "melodi_new") is False
+
+    sm = ServerManager(os.path.join(tmp_path, "servers.json"))
+    im = InstanceManager(os.path.join(tmp_path, "instances.json"))
+    sm._executors["local"] = ex
+    ctx = AppContext(server_manager=sm, instance_manager=im)
+    win = MainWindow(ctx=ctx)
+    qtbot.addWidget(win)
+
+    wiz = win.pages["install"]
+    wiz._step = 2
+    wiz._set_docker_availability(True, "v27.3.1")
+    wiz.rb_mode_docker.setChecked(True)
+    wiz.chk_melodi.setChecked(True)
+    wiz.chk_pg.setChecked(False)
+    wiz.chk_redis.setChecked(False)
+    wiz.docker_melodi_port_spin.setValue(5015)
+
+    # Projet existant -> bloqué
+    wiz.dest_edit.setText("/opt/byt3lab_melodi")
+    assert await wiz._check_target_availability() is False
+    assert "byt3lab_melodi" in wiz.comp_hint.text()
+
+    # Nouveau dossier / projet -> autorisé
+    wiz.dest_edit.setText("/opt/melodi_new")
+    assert await wiz._check_target_availability() is True
+
+
+@pytest.mark.asyncio
+async def test_deploy_archive_flattens_melodi_wrapper_dir(tmp_path):
+    import zipfile
+
+    zip_file = tmp_path / "melodi_wrapped.zip"
+    with zipfile.ZipFile(zip_file, "w") as zf:
+        zf.writestr("melodi/main.py", "print('ok')")
+        zf.writestr("melodi/docker-compose.yml", "services: {}")
+        zf.writestr("melodi/.env_example", "MELODI_PORT=5000")
+
+    dest_dir = tmp_path / "byt3lab_melodi"
+    ex = DummyDockerExecutor()
+    task = TaskProgress("flat1", "Flatten zip", ex.name)
+    res_dir = await MelodiInstaller().deploy_archive(
+        ex, task, zip_path=str(zip_file), destination_dir=str(dest_dir), delete_zip=False
+    )
+    assert res_dir == str(dest_dir)
+    joined = "\n".join(ex.commands)
+    assert f"cp -a {dest_dir}/melodi/. {dest_dir}/" in joined
+    assert f"rm -rf {dest_dir}/melodi" in joined
+
+
+def test_secure_password_generator_and_deployment_json_export(qtbot, tmp_path):
+    from app.ui.pages.install_wizard import generate_secure_password
+
+    pwd = generate_secure_password(24)
+    assert len(pwd) == 24
+    assert any(c.isupper() for c in pwd)
+    assert any(c.islower() for c in pwd)
+    assert any(c.isdigit() for c in pwd)
+    assert not any(c in " '\"$\n\r" for c in pwd)
+
+    sm = ServerManager(os.path.join(tmp_path, "servers.json"))
+    im = InstanceManager(os.path.join(tmp_path, "instances.json"))
+    ctx = AppContext(server_manager=sm, instance_manager=im)
+    win = MainWindow(ctx=ctx)
+    qtbot.addWidget(win)
+
+    wiz = win.pages["install"]
+    wiz._step = 2
+    wiz._set_docker_availability(True, "v27.3.1")
+    wiz.dest_edit.setText("/opt/byt3lab_melodi")
+    wiz.rb_mode_docker.setChecked(True)
+    wiz.chk_melodi.setChecked(True)
+    wiz.chk_pg.setChecked(True)
+    wiz.chk_redis.setChecked(True)
+    wiz.docker_melodi_port_spin.setValue(5020)
+    wiz.docker_pg_port_spin.setValue(5455)
+    wiz.docker_redis_port_spin.setValue(6390)
+    wiz.docker_network_edit.setText("melodi_prod_net")
+
+    # Clic sur "Générer" remplit mot de passe + confirmation automatiquement
+    wiz.docker_db_gen_btn.click()
+    wiz.docker_redis_gen_btn.click()
+    assert len(wiz.docker_db_password_edit.text()) >= 16
+    assert wiz.docker_db_password_edit.text() == wiz.docker_db_password_confirm_edit.text()
+    assert wiz.docker_redis_password_edit.text() == wiz.docker_redis_password_confirm_edit.text()
+    assert wiz._validate_current_step() is True
+
+    # Vérifier le contenu du JSON exporté
+    export = wiz.build_deployment_export_data()
+    assert export["application"]["deployment_mode"] == "docker"
+    assert export["application"]["url"] == "http://localhost:5020"
+    assert export["application"]["install_dir"] == "/opt/byt3lab_melodi"
+    assert export["application"]["docker_project_name"] == "byt3lab_melodi"
+    assert export["application"]["docker_network"] == "melodi_prod_net"
+    assert export["postgresql"]["port"] == 5455
+    assert export["postgresql"]["password"] == wiz.docker_db_password_edit.text()
+    assert export["redis"]["port"] == 6390
+    assert export["redis"]["password"] == wiz.docker_redis_password_edit.text()

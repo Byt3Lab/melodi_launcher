@@ -343,6 +343,7 @@ class ServicesPage(QWidget):
                 "deployment_mode": inst.get("deployment_mode", "native"),
                 "container_name": inst.get("container_name", inst["service_name"]),
                 "docker_compose_file": inst.get("docker_compose_file"),
+                "docker_project_name": inst.get("docker_project_name"),
                 "desc": desc,
                 "is_melodi": True,
                 "is_default": False,
@@ -377,6 +378,7 @@ class ServicesPage(QWidget):
                 "deployment_mode": inst.get("deployment_mode", "native"),
                 "container_name": inst.get("container_name", inst["service_name"]),
                 "docker_compose_file": inst.get("docker_compose_file"),
+                "docker_project_name": inst.get("docker_project_name"),
                 "desc": inst.get("install_dir") or t("services.pg_desc"),
                 "is_melodi": False,
                 "is_default": False,
@@ -411,6 +413,7 @@ class ServicesPage(QWidget):
                 "deployment_mode": inst.get("deployment_mode", "native"),
                 "container_name": inst.get("container_name", inst["service_name"]),
                 "docker_compose_file": inst.get("docker_compose_file"),
+                "docker_project_name": inst.get("docker_project_name"),
                 "desc": inst.get("install_dir") or t("services.redis_desc"),
                 "is_melodi": False,
                 "is_default": False,
@@ -650,12 +653,14 @@ class ServicesPage(QWidget):
                     self.ctx.executor,
                     meta["install_dir"],
                     [compose_file],
+                    project_name=meta.get("docker_project_name"),
                     on_output=self.ctx.emit_log,
                 )
             else:
                 res = await DockerManager.start_container(
                     self.ctx.executor,
                     meta.get("container_name", svc_id),
+                    project_name=meta.get("docker_project_name"),
                     on_output=self.ctx.emit_log,
                 )
             self.ctx.show_toast(res["message"], "success" if res["success"] else "error")
@@ -787,6 +792,7 @@ class ServicesPage(QWidget):
                     meta.get("container_name", svc_id),
                     compose_dir=meta.get("install_dir"),
                     compose_file=meta.get("docker_compose_file"),
+                    project_name=meta.get("docker_project_name"),
                     on_output=self.ctx.emit_log,
                 )
                 msg = t("services.container_deleted_keep_source", name=svc_id) if res["success"] else res["message"]
@@ -865,6 +871,7 @@ class ServicesPage(QWidget):
                         cname,
                         compose_dir=meta.get("install_dir"),
                         compose_file=meta.get("docker_compose_file"),
+                        project_name=meta.get("docker_project_name"),
                         on_output=self.ctx.emit_log,
                     )
                 elif action == "stop":

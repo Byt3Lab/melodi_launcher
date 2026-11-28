@@ -85,17 +85,33 @@ class DockerManager:
         return "not_installed"
 
     @staticmethod
+    async def project_exists(executor: Executor, project_name: str) -> bool:
+        """Vérifie si un projet Docker Compose (conteneur actif ou arrêté) existe déjà sur la machine cible."""
+        if not project_name:
+            return False
+        if await executor.is_windows():
+            cmd = f'docker ps -a --filter "label=com.docker.compose.project={project_name}" --format "{{{{.Names}}}}"'
+        else:
+            lbl = shlex.quote(f"label=com.docker.compose.project={project_name}")
+            cmd = f"docker ps -a --filter {lbl} --format '{{{{.Names}}}}'"
+        code, stdout, _ = await DockerManager._run_docker(executor, cmd, timeout=8.0)
+        return code == 0 and bool(stdout.strip())
+
+    @staticmethod
     async def start_container(
         executor: Executor,
         container_name: str,
         compose_dir: Optional[str] = None,
         compose_file: Optional[str] = None,
+        project_name: Optional[str] = None,
         on_output: Optional[Callable[[str], None]] = None,
     ) -> Dict[str, Any]:
         """Démarre un conteneur existant ou le recrée via docker compose up -d si absent."""
         status = await DockerManager.get_container_status(executor, container_name)
         if status == "not_installed" and compose_dir and compose_file:
-            return await DockerManager.compose_up(executor, compose_dir, [compose_file], on_output=on_output)
+            return await DockerManager.compose_up(
+                executor, compose_dir, [compose_file], project_name=project_name, on_output=on_output
+            )
 
         target = container_name if await executor.is_windows() else shlex.quote(container_name)
         code, _, stderr = await DockerManager._run_docker(executor, f"docker start {target}", on_output=on_output)
@@ -138,6 +154,7 @@ class DockerManager:
         container_name: str,
         compose_dir: Optional[str] = None,
         compose_file: Optional[str] = None,
+        project_name: Optional[str] = None,
         on_output: Optional[Callable[[str], None]] = None,
     ) -> Dict[str, Any]:
         """Arrête et supprime un conteneur Docker (sans détruire les volumes de données)."""
@@ -145,9 +162,11 @@ class DockerManager:
             compose_cmd = await DockerManager.get_compose_command(executor)
             if compose_cmd:
                 if await executor.is_windows():
-                    cmd = f'cd /d "{compose_dir}" && {compose_cmd} -f "{compose_file}" down'
+                    proj_arg = f' -p "{project_name}"' if project_name else ""
+                    cmd = f'cd /d "{compose_dir}" && {compose_cmd}{proj_arg} -f "{compose_file}" down'
                 else:
-                    cmd = f"cd {shlex.quote(compose_dir)} && {compose_cmd} -f {shlex.quote(compose_file)} down"
+                    proj_arg = f" -p {shlex.quote(project_name)}" if project_name else ""
+                    cmd = f"cd {shlex.quote(compose_dir)} && {compose_cmd}{proj_arg} -f {shlex.quote(compose_file)} down"
                 code, _, stderr = await DockerManager._run_docker(executor, cmd, timeout=60.0, on_output=on_output)
                 if code == 0:
                     return {"success": True, "message": t("docker.removed", name=container_name)}
@@ -177,6 +196,7 @@ class DockerManager:
         project_dir: str,
         compose_files: List[str],
         build: bool = False,
+        project_name: Optional[str] = None,
         on_output: Optional[Callable[[str], None]] = None,
     ) -> Dict[str, Any]:
         """Lance un ou plusieurs fichiers Docker Compose dans project_dir."""
@@ -186,13 +206,15 @@ class DockerManager:
 
         is_win = await executor.is_windows()
         if is_win:
+            proj_arg = f' -p "{project_name}"' if project_name else ""
             files_arg = " ".join(f'-f "{f}"' for f in compose_files)
             build_flag = " --build" if build else ""
-            cmd = f'cd /d "{project_dir}" && {compose_cmd} {files_arg} up -d{build_flag}'
+            cmd = f'cd /d "{project_dir}" && {compose_cmd}{proj_arg} {files_arg} up -d{build_flag}'
         else:
+            proj_arg = f" -p {shlex.quote(project_name)}" if project_name else ""
             files_arg = " ".join(f"-f {shlex.quote(f)}" for f in compose_files)
             build_flag = " --build" if build else ""
-            cmd = f"cd {shlex.quote(project_dir)} && {compose_cmd} {files_arg} up -d{build_flag}"
+            cmd = f"cd {shlex.quote(project_dir)} && {compose_cmd}{proj_arg} {files_arg} up -d{build_flag}"
 
         code, stdout, stderr = await DockerManager._run_docker(executor, cmd, timeout=600.0, on_output=on_output)
         return {
@@ -205,28 +227,14 @@ class DockerManager:
     @staticmethod
     async def check_container_availability(executor: Executor, container_name: str, port: int) -> Dict[str, bool]:
         """Vérifie si un nom de conteneur et un port TCP sont disponibles sur la machine cible."""
+        from app.system.systemd_manager import SystemdManager
+
         status = await DockerManager.get_container_status(executor, container_name)
         container_exists = status in ("active", "stopped")
-
-        if await executor.is_windows():
-            cmd = (
-                f'powershell -NoProfile -Command "'
-                f"if (Get-NetTCPConnection -LocalPort {int(port)} -State Listen -ErrorAction SilentlyContinue) "
-                f"{{ 'used' }} else {{ 'free' }}\""
-            )
-            code, stdout, _ = await executor.run(cmd, timeout=5.0)
-            port_in_use = code == 0 and stdout.strip().lower() == "used"
-        elif await executor.is_macos():
-            cmd = f'sh -c "lsof -iTCP:{int(port)} -sTCP:LISTEN -P -n >/dev/null 2>&1 && echo used || echo free"'
-            code, stdout, _ = await executor.run(cmd, timeout=5.0)
-            port_in_use = code == 0 and "used" in stdout.lower()
-        else:
-            cmd = f'sh -c "ss -tlnH sport = :{int(port)} 2>/dev/null | grep -q . && echo used || echo free"'
-            code, stdout, _ = await executor.run(cmd, timeout=5.0)
-            port_in_use = code == 0 and "used" in stdout.lower()
+        port_available = await SystemdManager.is_port_available(executor, port)
 
         return {
             "service_available": not container_exists,
-            "port_available": not port_in_use,
-            "available": (not container_exists) and (not port_in_use),
+            "port_available": port_available,
+            "available": (not container_exists) and port_available,
         }
