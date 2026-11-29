@@ -3,6 +3,8 @@ DockerManager: Gestion cross-platform de Docker et Docker Compose via l'interfac
 (local ou distant SSH, Linux ou Windows).
 """
 
+import os
+import re
 import shlex
 from typing import Any, Callable, Dict, List, Optional
 from app.i18n import t
@@ -302,6 +304,118 @@ class DockerManager:
             "stderr": stderr,
             "message": t("docker.compose_up_ok") if code == 0 else t("docker.compose_up_failed", error=stderr.strip() or stdout.strip()),
         }
+
+    @staticmethod
+    async def compose_pull_and_up(
+        executor: Executor,
+        project_dir: str,
+        compose_files: List[str],
+        build: bool = False,
+        project_name: Optional[str] = None,
+        on_output: Optional[Callable[[str], None]] = None,
+    ) -> Dict[str, Any]:
+        """Met à jour un ou plusieurs services Docker Compose (pull ou build + force-recreate sans perte de volumes)."""
+        compose_cmd = await DockerManager.get_compose_command(executor)
+        if not compose_cmd:
+            return {"success": False, "message": t("docker.compose_missing")}
+
+        is_win = await executor.is_windows()
+        if is_win:
+            proj_arg = f' -p "{project_name}"' if project_name else ""
+            files_arg = " ".join(f'-f "{f}"' for f in compose_files)
+            if build:
+                cmd = f'cd /d "{project_dir}" && {compose_cmd}{proj_arg} {files_arg} up -d --build --force-recreate'
+            else:
+                cmd = (
+                    f'cd /d "{project_dir}" && {compose_cmd}{proj_arg} {files_arg} pull && '
+                    f'{compose_cmd}{proj_arg} {files_arg} up -d --force-recreate'
+                )
+        else:
+            proj_arg = f" -p {shlex.quote(project_name)}" if project_name else ""
+            files_arg = " ".join(f"-f {shlex.quote(f)}" for f in compose_files)
+            if build:
+                cmd = f"cd {shlex.quote(project_dir)} && {compose_cmd}{proj_arg} {files_arg} up -d --build --force-recreate"
+            else:
+                cmd = (
+                    f"cd {shlex.quote(project_dir)} && {compose_cmd}{proj_arg} {files_arg} pull && "
+                    f"{compose_cmd}{proj_arg} {files_arg} up -d --force-recreate"
+                )
+
+        code, stdout, stderr = await DockerManager._run_docker(executor, cmd, timeout=600.0, on_output=on_output)
+        return {
+            "success": code == 0,
+            "stdout": stdout,
+            "stderr": stderr,
+            "message": t("docker.compose_update_ok") if code == 0 else t("docker.compose_update_failed", error=stderr.strip() or stdout.strip()),
+        }
+
+    @staticmethod
+    def _parse_published_port(ports_str: str) -> Optional[int]:
+        """Extrait le premier port hôte TCP publié depuis la chaîne `{{.Ports}}` de Docker."""
+        if not ports_str:
+            return None
+        match = re.search(r":(\d+)->\d+/(?:tcp|udp)", ports_str)
+        if match:
+            try:
+                return int(match.group(1))
+            except ValueError:
+                return None
+        return None
+
+    @staticmethod
+    async def list_containers(executor: Executor) -> List[Dict[str, Any]]:
+        """Liste les conteneurs Docker existants avec leurs métadonnées Docker Compose éventuelles."""
+        fmt = (
+            '{{.Names}}\t{{.State}}\t'
+            '{{.Label "com.docker.compose.project"}}\t'
+            '{{.Label "com.docker.compose.project.working_dir"}}\t'
+            '{{.Label "com.docker.compose.project.config_files"}}\t'
+            '{{.Ports}}'
+        )
+        if await executor.is_windows():
+            win_fmt = fmt.replace('"', '\\"')
+            cmd = f'docker ps -a --format "{win_fmt}"'
+        else:
+            cmd = f"docker ps -a --format {shlex.quote(fmt)}"
+
+        code, stdout, _ = await DockerManager._run_docker(executor, cmd, timeout=15.0)
+        if code != 0 or not stdout:
+            return []
+
+        containers: List[Dict[str, Any]] = []
+        for raw_line in stdout.splitlines():
+            line = raw_line.rstrip("\r\n")
+            if not line.strip():
+                continue
+            parts = line.split("\t")
+            while len(parts) < 6:
+                parts.append("")
+            name = parts[0].strip()
+            if not name:
+                continue
+            state_raw = parts[1].strip().lower()
+            status = "active" if state_raw == "running" else "stopped"
+            project_name = parts[2].strip()
+            working_dir = parts[3].strip()
+            config_files_raw = parts[4].strip()
+            ports_raw = parts[5].strip()
+
+            compose_file = ""
+            if config_files_raw:
+                first_cfg = config_files_raw.split(",")[0].strip()
+                if first_cfg:
+                    compose_file = os.path.basename(first_cfg.replace("\\", "/"))
+
+            containers.append({
+                "name": name,
+                "status": status,
+                "project_name": project_name,
+                "working_dir": working_dir,
+                "compose_file": compose_file,
+                "port": DockerManager._parse_published_port(ports_raw),
+                "ports_raw": ports_raw,
+            })
+        return containers
 
     @staticmethod
     async def check_container_availability(executor: Executor, container_name: str, port: int) -> Dict[str, bool]:

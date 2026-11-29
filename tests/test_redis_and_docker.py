@@ -585,6 +585,92 @@ def test_secure_password_generator_and_deployment_json_export(qtbot, tmp_path):
     assert export["application"]["force_rebuild"] is False
 
 
+@pytest.mark.asyncio
+async def test_update_flows_docker_and_native(qtbot, tmp_path):
+    from app.system.package_manager import PackageManager
+    from app.ui.pages.services import UpdateMelodiDialog
+
+    # 1. Docker pull + force-recreate & build + force-recreate
+    ex = DummyDockerExecutor(docker_available=True)
+    res_pull = await DockerManager.compose_pull_and_up(
+        ex, "/opt/melodi-hub", ["docker-compose-postgres.yml"], build=False, project_name="melodi-hub"
+    )
+    assert res_pull["success"] is True
+    assert any(
+        "docker compose -p melodi-hub -f docker-compose-postgres.yml pull && docker compose -p melodi-hub -f docker-compose-postgres.yml up -d --force-recreate" in c
+        for c in ex.commands
+    )
+
+    res_build = await DockerManager.compose_pull_and_up(
+        ex, "/opt/melodi-hub", ["docker-compose.yml"], build=True, project_name="melodi-hub"
+    )
+    assert res_build["success"] is True
+    assert any(
+        "docker compose -p melodi-hub -f docker-compose.yml up -d --build --force-recreate" in c
+        for c in ex.commands
+    )
+
+    # 2. Native Linux updates (MELODI, PostgreSQL, Redis)
+    ex_lin = DummyDockerExecutor()
+    t_pg = TaskProgress("upg_pg", "Upgrade PG", ex_lin.name)
+    await PostgreSQLInstaller().update_native(ex_lin, t_pg, service_name="postgresql")
+    assert not t_pg.is_failed()
+    joined_pg = "\n".join(ex_lin.commands)
+    assert "apt-get install --only-upgrade -y postgresql" in joined_pg
+    assert "systemctl restart postgresql" in joined_pg
+
+    ex_r = DummyDockerExecutor()
+    t_r = TaskProgress("upg_r", "Upgrade Redis", ex_r.name)
+    await RedisInstaller().update_native(ex_r, t_r, service_name="redis-server")
+    assert not t_r.is_failed()
+    joined_r = "\n".join(ex_r.commands)
+    assert "apt-get install --only-upgrade -y redis-server" in joined_r
+    assert "systemctl restart redis-server" in joined_r
+
+    ex_m = DummyDockerExecutor()
+    t_m = TaskProgress("upg_m", "Upgrade MELODI", ex_m.name)
+    await MelodiInstaller().update_native(ex_m, t_m, app_dir="/opt/melodi", service_name="melodi")
+    assert not t_m.is_failed()
+    joined_m = "\n".join(ex_m.commands)
+    assert "/opt/melodi/venv/bin/pip install --upgrade -r /opt/melodi/requirements.txt" in joined_m
+    assert "systemctl restart melodi" in joined_m
+
+    # 3. PackageManager.upgrade on macOS and Windows
+    ex_mac = DummyDockerExecutor()
+    ex_mac._os_family = "darwin"
+    res_mac = await PackageManager.upgrade(ex_mac, "redis-server")
+    assert res_mac["success"] is True
+    assert any("brew upgrade redis" in c for c in ex_mac.commands)
+
+    ex_win = DummyDockerExecutor()
+    ex_win._os_family = "windows"
+    res_win = await PackageManager.upgrade(ex_win, "postgresql")
+    assert res_win["success"] is True
+    assert any("winget upgrade --id PostgreSQL.PostgreSQL" in c for c in ex_win.commands)
+
+    # 4. UpdateMelodiDialog (Docker & Native) + act_update on ServicesPage
+    dlg_d = UpdateMelodiDialog({"name": "MELODI Hub", "install_dir": "/opt/melodi-hub", "deployment_mode": "docker"})
+    qtbot.addWidget(dlg_d)
+    assert dlg_d.get_update_options() == {"use_source": False, "source_path": "", "build_docker": False}
+    dlg_d.rb_source.setChecked(True)
+    assert dlg_d.update_btn.isEnabled() is False
+    dlg_d.source_edit.setText("https://example.com/melodi-v2.zip")
+    assert dlg_d.update_btn.isEnabled() is True
+    assert dlg_d.get_update_options() == {
+        "use_source": True,
+        "source_path": "https://example.com/melodi-v2.zip",
+        "build_docker": True,
+    }
+
+    sm = ServerManager(os.path.join(tmp_path, "servers.json"))
+    im = InstanceManager(os.path.join(tmp_path, "instances.json"))
+    ctx = AppContext(server_manager=sm, instance_manager=im)
+    win = MainWindow(ctx=ctx)
+    qtbot.addWidget(win)
+    assert win.pages["services"]._cards["postgresql"]["act_update"] is not None
+    assert win.pages["services"]._cards["redis-server"]["act_update"] is not None
+
+
 def test_docker_manager_image_exists_and_compose_build():
     """Vérifie image_exists, get_compose_images et compose_build --no-cache."""
     import asyncio

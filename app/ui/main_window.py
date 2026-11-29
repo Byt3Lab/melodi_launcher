@@ -5,10 +5,11 @@ MainWindow: Fenêtre principale PySide6 pour MELODI Control Center.
 import os
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
-    QMainWindow, QWidget, QHBoxLayout, QStackedWidget, QApplication
+    QMainWindow, QWidget, QHBoxLayout, QStackedWidget, QApplication, QDialog
 )
 from app.i18n import t
 from app.ui.app_context import AppContext
+from app.ui.dialogs.login_dialog import LoginDialog
 from app.ui.sidebar import Sidebar
 from app.ui.theme import build_stylesheet
 from app.ui.widgets.toast import ToastManager
@@ -17,6 +18,7 @@ from app.ui.pages.install_wizard import InstallWizardPage
 from app.ui.pages.services import ServicesPage
 from app.ui.pages.logs import LogsPage
 from app.ui.pages.servers import ServersPage
+from app.ui.pages.security import SecurityPage
 from app.utils.helpers import resource_path
 
 
@@ -53,6 +55,7 @@ class MainWindow(QMainWindow):
 
         # Connexions
         self.sidebar.page_selected.connect(self._switch_page)
+        self.sidebar.lock_requested.connect(self.lock_session)
         self.ctx.navigate_requested.connect(self.sidebar.select_page)
         self.ctx.server_changed.connect(self._reload_for_server)
         self.ctx.toast_requested.connect(self.toast_manager.show)
@@ -69,6 +72,7 @@ class MainWindow(QMainWindow):
             "services": ServicesPage(self.ctx, self),
             "logs": LogsPage(self.ctx, self),
             "servers": ServersPage(self.ctx, self),
+            "security": SecurityPage(self.ctx, self),
         }
         for page in self.pages.values():
             self.stack.addWidget(page)
@@ -102,6 +106,20 @@ class MainWindow(QMainWindow):
         if app is not None:
             app.setStyleSheet(build_stylesheet(theme_name))
         self.sidebar.refresh_icons()
+
+    def lock_session(self) -> None:
+        prev_user = self.ctx.current_user
+        if prev_user:
+            self.ctx.record_audit("auth.logout", target=prev_user, status="success")
+        self.ctx.set_current_user(None)
+        self.hide()
+        dlg = LoginDialog(self.ctx, self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.show()
+        else:
+            app = QApplication.instance()
+            if app is not None:
+                app.quit()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)

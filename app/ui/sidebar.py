@@ -21,11 +21,13 @@ NAV_ITEMS = [
     ("services", "nav.services", "services"),
     ("logs", "nav.logs", "logs"),
     ("servers", "nav.servers", "servers"),
+    ("security", "nav.security", "shield"),
 ]
 
 
 class Sidebar(QFrame):
     page_selected = Signal(str)
+    lock_requested = Signal()
 
     def __init__(self, ctx: AppContext, parent=None):
         super().__init__(parent)
@@ -103,10 +105,23 @@ class Sidebar(QFrame):
         self.theme_btn.clicked.connect(self.ctx.toggle_theme)
         layout.addWidget(self.theme_btn)
 
+        # Connected user & lock session button
+        self.user_lbl = QLabel()
+        self.user_lbl.setObjectName("MutedText")
+        self.user_lbl.setStyleSheet("font-size: 11px; padding: 2px 4px;")
+        layout.addWidget(self.user_lbl)
+
+        self.lock_btn = QPushButton()
+        self.lock_btn.setProperty("variant", "ghost")
+        self.lock_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.lock_btn.clicked.connect(self.lock_requested.emit)
+        layout.addWidget(self.lock_btn)
+
         self.ctx.servers_updated.connect(self.refresh_servers)
         self.ctx.server_changed.connect(self._sync_server_selection)
         self.ctx.theme_changed.connect(self.refresh_icons)
         self.ctx.language_changed.connect(self.retranslate)
+        self.ctx.user_changed.connect(self._refresh_user_badge)
 
         self.retranslate()
         self.refresh_servers()
@@ -120,7 +135,20 @@ class Sidebar(QFrame):
         for _, (btn, tr_key, _) in self._nav_buttons.items():
             btn.setText(f"  {t(tr_key)}")
         self._sync_language_combo()
+        self._refresh_user_badge()
         self.refresh_icons()
+
+    def _refresh_user_badge(self, *_) -> None:
+        user = self.ctx.current_user
+        self.user_lbl.setVisible(bool(user))
+        if user:
+            rec = self.ctx.auth_manager.get_user(user)
+            if rec:
+                role_txt = t("security.role_admin") if rec.get("role", "admin") == "admin" else t("security.role_operator")
+                self.user_lbl.setText(t("nav.connected_user_role", name=user, role=role_txt))
+            else:
+                self.user_lbl.setText(t("nav.connected_user", name=user))
+        self.lock_btn.setText(f"  {t('nav.lock_session')}")
 
     def _sync_language_combo(self) -> None:
         self.lang_combo.blockSignals(True)
@@ -185,3 +213,4 @@ class Sidebar(QFrame):
         else:
             self.theme_btn.setText(f"  {t('nav.theme_dark')}")
             self.theme_btn.setIcon(load_svg_icon("moon", color=t_tok["text_secondary"], size=16))
+        self.lock_btn.setIcon(load_svg_icon("lock", color=t_tok["text_secondary"], size=16))

@@ -115,3 +115,48 @@ class PackageManager:
             "stderr": stderr,
             "message": t("package.installed", name=package_name) if code == 0 else t("package.install_failed", name=package_name, error=stderr.strip())
         }
+
+    @staticmethod
+    async def upgrade(
+        executor: Executor,
+        package_name: str,
+        on_output: Optional[Callable[[str], None]] = None
+    ) -> Dict[str, Any]:
+        """Met à jour un paquet via apt-get (Linux), winget (Windows) ou Homebrew (macOS)."""
+        if await executor.is_windows():
+            winget_id = WINDOWS_WINGET_MAP.get(package_name, package_name)
+            cmd = (
+                f"winget upgrade --id {winget_id} --exact --silent "
+                f"--accept-package-agreements --accept-source-agreements"
+            )
+            code, stdout, stderr = await executor.run(cmd, timeout=600.0, on_output=on_output)
+            # winget renvoie parfois un code non-nul quand aucun upgrade n'est disponible
+            already_latest = "no applicable update" in (stdout + stderr).lower() or "no newer package" in (stdout + stderr).lower()
+            ok = code == 0 or already_latest
+            return {
+                "success": ok,
+                "stdout": stdout,
+                "stderr": stderr,
+                "message": t("package.upgraded", name=package_name) if ok else t("package.upgrade_failed", name=package_name, error=stderr.strip() or stdout.strip())
+            }
+
+        if await executor.is_macos():
+            formula = MACOS_BREW_MAP.get(package_name, package_name)
+            code, stdout, stderr = await executor.run(f"brew upgrade {formula}", timeout=600.0, on_output=on_output)
+            already_latest = "already installed" in (stdout + stderr).lower()
+            ok = code == 0 or already_latest
+            return {
+                "success": ok,
+                "stdout": stdout,
+                "stderr": stderr,
+                "message": t("package.upgraded", name=package_name) if ok else t("package.upgrade_failed", name=package_name, error=stderr.strip() or stdout.strip())
+            }
+
+        cmd = f"DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install --only-upgrade -y {package_name}"
+        code, stdout, stderr = await executor.run_sudo(cmd, timeout=300.0, on_output=on_output)
+        return {
+            "success": code == 0,
+            "stdout": stdout,
+            "stderr": stderr,
+            "message": t("package.upgraded", name=package_name) if code == 0 else t("package.upgrade_failed", name=package_name, error=stderr.strip())
+        }

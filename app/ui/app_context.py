@@ -2,8 +2,11 @@
 AppContext: État partagé de l'application (serveur actif, bus de logs, notifications, thème, langue).
 """
 
+from typing import Optional
 from PySide6.QtCore import QObject, Signal, QSettings
 from app import i18n
+from app.core.audit_logger import AuditLogger
+from app.core.auth_manager import AuthManager
 from app.core.server_manager import ServerManager
 from app.core.instance_manager import InstanceManager
 from app.remote.executor import Executor
@@ -19,18 +22,25 @@ class AppContext(QObject):
     language_changed = Signal(str)
     toast_requested = Signal(str, str)  # message, kind (info|success|warning|error)
     navigate_requested = Signal(str)    # page key
+    user_changed = Signal(str)
+    audit_logged = Signal(dict)
 
     def __init__(
         self,
         server_manager: ServerManager | None = None,
         settings: QSettings | None = None,
         instance_manager: InstanceManager | None = None,
+        auth_manager: AuthManager | None = None,
+        audit_logger: AuditLogger | None = None,
     ):
         super().__init__()
         self.server_manager = server_manager or ServerManager()
         self.instance_manager = instance_manager or InstanceManager()
+        self.auth_manager = auth_manager or AuthManager()
+        self.audit_logger = audit_logger or AuditLogger()
         self.settings = settings or QSettings("Byt3lab", "MelodiLauncher")
         self._current_server_id = "local"
+        self._current_user: Optional[str] = None
 
         saved_theme = self.settings.value("theme", "dark")
         self._theme_name = saved_theme if saved_theme in ("dark", "light") else "dark"
@@ -89,3 +99,36 @@ class AppContext(QObject):
 
     def show_toast(self, message: str, kind: str = "info") -> None:
         self.toast_requested.emit(message, kind)
+
+    @property
+    def current_user(self) -> Optional[str]:
+        return self._current_user
+
+    @property
+    def is_admin(self) -> bool:
+        return bool(self._current_user and self.auth_manager.is_admin(self._current_user))
+
+    def set_current_user(self, username: Optional[str]) -> None:
+        clean = (username or "").strip() or None
+        self._current_user = clean
+        self.user_changed.emit(clean or "")
+
+    def record_audit(
+        self,
+        action: str,
+        target: str = "",
+        status: str = "success",
+        details: str = "",
+    ) -> dict:
+        srv = self.current_server
+        entry = self.audit_logger.log(
+            action=action,
+            target=target,
+            status=status,
+            details=details,
+            username=self._current_user or "system",
+            server_id=self._current_server_id,
+            server_name=srv.get("name", self._current_server_id),
+        )
+        self.audit_logged.emit(entry)
+        return entry

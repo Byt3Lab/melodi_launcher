@@ -810,3 +810,64 @@ class MelodiInstaller(BaseInstaller):
             on_output=on_output,
         )
         return code2 == 0, stderr2.strip()
+
+    async def update_native(
+        self,
+        executor: Executor,
+        task: TaskProgress,
+        app_dir: str,
+        service_name: str = "melodi",
+        source_dir: Optional[str] = None,
+        zip_path: Optional[str] = None,
+        url: Optional[str] = None,
+    ) -> None:
+        """Met à jour une installation native MELODI ERP (code optionnel + dépendances pip + redémarrage service)."""
+        from app.system.systemd_manager import SystemdManager
+
+        is_win = await executor.is_windows()
+        is_mac = await executor.is_macos()
+
+        if source_dir:
+            task.update(20, t("installer.melodi.updating_source", path=app_dir))
+            deployed = await self.deploy_source_folder(executor, task, source_dir, app_dir)
+            if not deployed or task.is_failed():
+                return
+            app_dir = deployed
+        elif zip_path or url:
+            task.update(20, t("installer.melodi.updating_source", path=app_dir))
+            deployed = await self.deploy_archive(
+                executor, task, zip_path=zip_path, url=url,
+                source_type="url" if url else None, destination_dir=app_dir,
+            )
+            if not deployed or task.is_failed():
+                return
+            app_dir = deployed
+
+        task.update(60, t("installer.melodi.updating_pip"))
+        if is_win:
+            c_v, o_v, _ = await executor.run(f'powershell -NoProfile -Command "Test-Path \'{app_dir}\\venv\\Scripts\\pip.exe\'"')
+            c_r, o_r, _ = await executor.run(f'powershell -NoProfile -Command "Test-Path \'{app_dir}\\requirements.txt\'"')
+            if c_v == 0 and o_v.strip().lower() == "true" and c_r == 0 and o_r.strip().lower() == "true":
+                pip_cmd = f'"{app_dir}\\venv\\Scripts\\pip.exe" install --upgrade -r "{app_dir}\\requirements.txt"'
+                code, _, stderr = await executor.run(pip_cmd, timeout=300.0, on_output=task.append_log)
+                if code != 0:
+                    task.update(70, t("installer.melodi.pip_warn", error=stderr.strip()[:200]))
+        else:
+            c_v, _, _ = await executor.run(f"test -x {shlex.quote(app_dir)}/venv/bin/pip")
+            c_r, _, _ = await executor.run(f"test -f {shlex.quote(app_dir)}/requirements.txt")
+            if c_v == 0 and c_r == 0:
+                pip_cmd = f"{shlex.quote(app_dir)}/venv/bin/pip install --upgrade -r {shlex.quote(app_dir)}/requirements.txt"
+                if is_mac:
+                    code, _, stderr = await executor.run(pip_cmd, timeout=300.0, on_output=task.append_log)
+                else:
+                    code, _, stderr = await executor.run_sudo(pip_cmd, timeout=300.0, on_output=task.append_log)
+                if code != 0:
+                    task.update(70, t("installer.melodi.pip_warn", error=stderr.strip()[:200]))
+
+        task.update(85, t("installer.melodi.restarting_service", name=service_name))
+        res = await SystemdManager.restart(executor, service_name, on_output=task.append_log)
+        if not res["success"]:
+            task.fail(res["message"])
+            return
+
+        task.complete(t("installer.melodi.update_done", name=service_name))

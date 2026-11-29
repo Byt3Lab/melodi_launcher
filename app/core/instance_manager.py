@@ -176,16 +176,18 @@ class InstanceManager:
             "name": name.strip() or default_name_map.get(kind, "MELODI ERP"),
             "service_name": svc,
             "port": port,
-            "install_dir": install_dir,
+            "install_dir": (install_dir or "").strip(),
             "deployment_mode": deployment_mode or "native",
             "is_default": False,
         }
         if deployment_mode == "docker":
-            record["container_name"] = container_name or svc
-            if docker_compose_file:
-                record["docker_compose_file"] = docker_compose_file
-            if docker_project_name:
-                record["docker_project_name"] = docker_project_name
+            record["container_name"] = (container_name or svc).strip()
+            compose_clean = (docker_compose_file or "").strip()
+            project_clean = (docker_project_name or "").strip()
+            if compose_clean:
+                record["docker_compose_file"] = compose_clean
+            if project_clean:
+                record["docker_project_name"] = project_clean
         if kind == "melodi" and pg_port is not None:
             record["pg_port"] = int(pg_port)
             record["pg_service_name"] = pg_service_name or slugify_pg_service_name(pg_port)

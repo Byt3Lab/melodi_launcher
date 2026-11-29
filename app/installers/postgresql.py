@@ -356,3 +356,17 @@ class PostgreSQLInstaller(BaseInstaller):
             task.fail(t("systemd.start_failed", name=service_name, error=stderr.strip()))
             return
         task.complete(t("installer.pg.done"))
+
+    async def update_native(self, executor: Executor, task: TaskProgress, service_name: str = "postgresql") -> None:
+        """Met à jour le paquet PostgreSQL natif puis redémarre le service."""
+        task.update(20, t("installer.pg.upgrading"))
+        res = await PackageManager.upgrade(executor, "postgresql", on_output=task.append_log)
+        if not res["success"]:
+            task.fail(res["message"])
+            return
+        task.update(75, t("installer.pg.restarting", name=service_name))
+        restart_res = await SystemdManager.restart(executor, service_name, on_output=task.append_log)
+        if not restart_res["success"]:
+            task.fail(restart_res["message"])
+            return
+        task.complete(t("installer.pg.update_done", name=service_name))

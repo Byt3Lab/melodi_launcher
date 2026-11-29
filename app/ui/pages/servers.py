@@ -11,6 +11,7 @@ from qasync import asyncSlot
 from app.i18n import t
 from app.ui.app_context import AppContext
 from app.ui.widgets.card import Card
+from app.ui.widgets.confirm_dialog import confirm_critical_action
 from app.ui.widgets.status_pill import StatusPill
 from app.ui.widgets.icon import load_svg_icon
 
@@ -152,9 +153,11 @@ class ServerDialog(QDialog):
 
             if self.server:
                 self.ctx.server_manager.update_server(self.server["id"], payload)
+                self.ctx.record_audit("server.update", target=payload["name"], status="success", details=payload["host"])
             else:
                 res = self.ctx.server_manager.add_server(payload)
                 self.ctx.set_current_server(res["server"]["id"])
+                self.ctx.record_audit("server.add", target=payload["name"], status="success", details=payload["host"])
 
         self.ctx.servers_updated.emit()
         self.accept()
@@ -205,6 +208,7 @@ class ServersPage(QWidget):
 
         self.ctx.servers_updated.connect(self.rebuild_list)
         self.ctx.server_changed.connect(lambda _: self.rebuild_list())
+        self.ctx.user_changed.connect(lambda _: self.rebuild_list())
         self.ctx.language_changed.connect(self.retranslate)
         self.retranslate()
 
@@ -279,6 +283,9 @@ class ServersPage(QWidget):
                 del_btn = QPushButton()
                 del_btn.setProperty("variant", "ghost")
                 del_btn.setIcon(load_svg_icon("trash", "#ef4444", 16))
+                if self.ctx.current_user and not self.ctx.is_admin:
+                    del_btn.setEnabled(False)
+                    del_btn.setToolTip(t("auth.err_forbidden"))
                 del_btn.clicked.connect(lambda _=False, s=sid: self._delete_server(s))
                 row.addWidget(del_btn)
 
@@ -294,8 +301,25 @@ class ServersPage(QWidget):
         dlg.exec()
 
     def _delete_server(self, sid: str):
+        srv = self.ctx.server_manager.get_server(sid) or {}
+        sname = srv.get("name", sid)
+        if self.ctx.current_user and not self.ctx.is_admin:
+            self.ctx.record_audit("server.delete", target=sname, status="failed", details="forbidden")
+            self.ctx.show_toast(t("auth.err_forbidden"), "error")
+            return
+        if not confirm_critical_action(
+            self,
+            self.ctx,
+            title=t("confirm.delete_server_title"),
+            message=t("confirm.delete_server_body", name=sname),
+            target=sname,
+            require_password=True,
+        ):
+            self.ctx.record_audit("server.delete", target=sname, status="cancelled")
+            return
         res = self.ctx.server_manager.delete_server(sid)
         if res["success"]:
+            self.ctx.record_audit("server.delete", target=sname, status="success")
             if self.ctx.current_server_id == sid:
                 self.ctx.set_current_server("local")
             self.ctx.servers_updated.emit()

@@ -37,6 +37,7 @@ from app.system.systemd_manager import SystemdManager
 from app.ui.app_context import AppContext
 from app.ui.pages.servers import ServerDialog
 from app.ui.widgets.card import Card
+from app.ui.widgets.confirm_dialog import confirm_critical_action
 from app.ui.widgets.stepper import StepperHeader, TaskChecklist
 from app.ui.widgets.status_pill import StatusPill
 from app.ui.widgets.log_view import LogView
@@ -1663,6 +1664,19 @@ class InstallWizardPage(QWidget):
         finally:
             self.next_btn.setEnabled(True)
         if ok:
+            inst_name = self.instance_name_edit.text().strip() or "MELODI ERP"
+            target_name = self.ctx.current_server.get("name", self.ctx.current_server_id)
+            if not confirm_critical_action(
+                self,
+                self.ctx,
+                title=t("confirm.install_title"),
+                message=t("confirm.install_body", name=inst_name, target=target_name),
+                target=f"{inst_name} @ {target_name}",
+                require_password=False,
+            ):
+                self.ctx.record_audit("install.start", target=inst_name, status="cancelled")
+                return
+            self.ctx.record_audit("install.start", target=inst_name, status="success")
             self._step = 4
             self._update_step_ui()
             self._start_installation()
@@ -1973,6 +1987,11 @@ class InstallWizardPage(QWidget):
                     )
 
             self.ctx.instances_updated.emit()
+            self.ctx.record_audit(
+                "install.complete",
+                target=self.instance_name_edit.text().strip() or "MELODI ERP",
+                status="success",
+            )
 
             self._install_completed = True
             self.progress_bar.setValue(100)
@@ -1986,6 +2005,12 @@ class InstallWizardPage(QWidget):
             self.ctx.show_toast(t("wizard.done_toast"), "success")
 
         except Exception as exc:
+            self.ctx.record_audit(
+                "install.complete",
+                target=self.instance_name_edit.text().strip() or "MELODI ERP",
+                status="failed",
+                details=str(exc),
+            )
             self._install_completed = False
             self.progress_title.setText(t("wizard.failed_title", error=exc))
             self.detail_logs.append_line(f"❌ {exc}")

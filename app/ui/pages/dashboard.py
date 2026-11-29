@@ -15,6 +15,7 @@ from app.system.system_info import SystemInfo
 from app.system.systemd_manager import SystemdManager
 from app.ui.app_context import AppContext
 from app.ui.widgets.card import Card
+from app.ui.widgets.confirm_dialog import confirm_critical_action
 from app.ui.widgets.metric_gauge import MetricGauge
 from app.ui.widgets.status_pill import StatusPill
 from app.ui.widgets.icon import load_svg_icon
@@ -407,6 +408,17 @@ class DashboardPage(QWidget):
         meta = self._service_meta.get(svc_id, {})
         is_docker = meta.get("deployment_mode") == "docker"
         action = btn.property("action") or "start"
+        if action == "stop":
+            if not confirm_critical_action(
+                self,
+                self.ctx,
+                title=t("confirm.stop_service_title"),
+                message=t("confirm.stop_service_body", name=meta.get("label", svc_id)),
+                target=svc_id,
+                require_password=False,
+            ):
+                self.ctx.record_audit("service.stop", target=svc_id, status="cancelled")
+                return
         btn.setEnabled(False)
         self._service_states[svc_id] = "running"
         self._render_services()
@@ -431,8 +443,15 @@ class DashboardPage(QWidget):
                     res = await SystemdManager.stop(executor, svc_id, on_output=self.ctx.emit_log)
                 else:
                     res = await SystemdManager.start(executor, svc_id, on_output=self.ctx.emit_log)
+            self.ctx.record_audit(
+                f"service.{action}",
+                target=svc_id,
+                status="success" if res["success"] else "failed",
+                details=res.get("message", ""),
+            )
             self.ctx.show_toast(res["message"], "success" if res["success"] else "error")
         except Exception as exc:
+            self.ctx.record_audit(f"service.{action}", target=svc_id, status="failed", details=str(exc))
             self.ctx.show_toast(str(exc), "error")
         finally:
             if shiboken6.isValid(self) and svc_id in self._service_rows:
