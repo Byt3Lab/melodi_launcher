@@ -200,7 +200,17 @@ def build_stylesheet(theme_name: str = "dark") -> str:
         color: #ffffff;
     }}
     QPushButton[variant="danger"]:disabled {{
-        opacity: 0.5;
+        opacity: 0.4;
+        color: {t["text_muted"]};
+        border-color: {t["border"]};
+        background-color: {t["bg_surface_alt"]};
+    }}
+
+    /* Compact table action buttons */
+    QPushButton[compact="true"] {{
+        padding: 4px 10px;
+        font-size: 12px;
+        border-radius: 6px;
     }}
 
     /* Ghost / Icon Button */
@@ -325,5 +335,63 @@ def build_stylesheet(theme_name: str = "dark") -> str:
     QMenu::item:selected {{
         background-color: {t["accent_soft"]};
         color: {t["accent"]};
+    }}
+
+    /* Tabs */
+    QTabWidget::pane {{
+        background-color: {t["bg_surface"]};
+        border: 1px solid {t["border"]};
+        border-radius: 10px;
+        top: -1px;
+    }}
+    QTabBar::tab {{
+        background-color: {t["bg_surface_alt"]};
+        color: {t["text_secondary"]};
+        border: 1px solid {t["border"]};
+        border-bottom: none;
+        border-top-left-radius: 8px;
+        border-top-right-radius: 8px;
+        padding: 9px 18px;
+        margin-right: 4px;
+        font-weight: 500;
+    }}
+    QTabBar::tab:selected {{
+        background-color: {t["bg_surface"]};
+        color: {t["accent"]};
+        font-weight: 600;
+    }}
+    QTabBar::tab:hover:!selected {{
+        color: {t["text_primary"]};
+    }}
+
+    /* Tables */
+    QTableWidget, QTableView {{
+        background-color: {t["bg_input"]};
+        alternate-background-color: {t["bg_surface_alt"]};
+        color: {t["text_primary"]};
+        gridline-color: {t["border"]};
+        border: 1px solid {t["border"]};
+        border-radius: 8px;
+        selection-background-color: {t["accent_soft"]};
+        selection-color: {t["text_primary"]};
+        outline: none;
+    }}
+    QTableWidget::item, QTableView::item {{
+        padding: 6px 10px;
+        border: none;
+    }}
+    QHeaderView::section {{
+        background-color: {t["bg_surface_alt"]};
+        color: {t["text_secondary"]};
+        border: none;
+        border-bottom: 1px solid {t["border"]};
+        border-right: 1px solid {t["border"]};
+        padding: 8px 10px;
+        font-weight: 600;
+        font-size: 12px;
+    }}
+    QTableCornerButton::section {{
+        background-color: {t["bg_surface_alt"]};
+        border: none;
     }}
     """

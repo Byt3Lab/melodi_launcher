@@ -3,6 +3,7 @@ SecurityPage: Gestion des utilisateurs (jusqu'à 3 max) et consultation/export d
 """
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QTabWidget,
     QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView,
@@ -221,8 +222,16 @@ class SecurityPage(QWidget):
         self.users_table = QTableWidget(0, 5)
         self.users_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.users_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.users_table.setAlternatingRowColors(True)
+        self.users_table.setShowGrid(False)
+        self.users_table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.users_table.verticalHeader().setVisible(False)
-        self.users_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.users_table.verticalHeader().setDefaultSectionSize(48)
+        uhdr = self.users_table.horizontalHeader()
+        for col in range(4):
+            uhdr.setSectionResizeMode(col, QHeaderView.ResizeMode.Stretch)
+        uhdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
+        self.users_table.setColumnWidth(4, 220)
         users_lay.addWidget(self.users_table, stretch=1)
 
         # --- Tab 2: Journal d'audit ---
@@ -271,9 +280,20 @@ class SecurityPage(QWidget):
         self.audit_table = QTableWidget(0, 7)
         self.audit_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.audit_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.audit_table.setAlternatingRowColors(True)
+        self.audit_table.setShowGrid(False)
+        self.audit_table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.audit_table.verticalHeader().setVisible(False)
-        self.audit_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        self.audit_table.horizontalHeader().setStretchLastSection(True)
+        self.audit_table.verticalHeader().setDefaultSectionSize(38)
+        ahdr = self.audit_table.horizontalHeader()
+        ahdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        ahdr.setStretchLastSection(True)
+        self.audit_table.setColumnWidth(0, 155)
+        self.audit_table.setColumnWidth(1, 105)
+        self.audit_table.setColumnWidth(2, 130)
+        self.audit_table.setColumnWidth(3, 145)
+        self.audit_table.setColumnWidth(4, 140)
+        self.audit_table.setColumnWidth(5, 90)
         audit_lay.addWidget(self.audit_table, stretch=1)
 
         self.tabs.addTab(users_tab, "")
@@ -347,6 +367,12 @@ class SecurityPage(QWidget):
                 break
         self.status_filter.blockSignals(False)
 
+    @staticmethod
+    def _format_ts(ts: str) -> str:
+        if not ts:
+            return ""
+        return ts.replace("T", " ").split("+")[0].split(".")[0]
+
     def refresh_users(self, *_) -> None:
         users = self.ctx.auth_manager.list_users()
         count = len(users)
@@ -380,20 +406,22 @@ class SecurityPage(QWidget):
         for row_idx, u in enumerate(users):
             uname = u["username"]
             role_txt = t("security.role_admin") if u.get("role", "admin") == "admin" else t("security.role_operator")
-            last_login = u.get("last_login_at") or t("security.never_logged")
+            last_login = self._format_ts(u.get("last_login_at", "")) or t("security.never_logged")
 
             self.users_table.setItem(row_idx, 0, QTableWidgetItem(uname))
             self.users_table.setItem(row_idx, 1, QTableWidgetItem(role_txt))
-            self.users_table.setItem(row_idx, 2, QTableWidgetItem(u.get("created_at", "")))
+            self.users_table.setItem(row_idx, 2, QTableWidgetItem(self._format_ts(u.get("created_at", ""))))
             self.users_table.setItem(row_idx, 3, QTableWidgetItem(last_login))
 
             actions_w = QWidget()
+            actions_w.setStyleSheet("background: transparent;")
             actions_lay = QHBoxLayout(actions_w)
-            actions_lay.setContentsMargins(4, 2, 4, 2)
-            actions_lay.setSpacing(6)
+            actions_lay.setContentsMargins(6, 4, 6, 4)
+            actions_lay.setSpacing(8)
 
             pwd_btn = QPushButton(t("security.change_pwd_btn"))
             pwd_btn.setProperty("variant", "secondary")
+            pwd_btn.setProperty("compact", "true")
             is_self = bool(self.ctx.current_user and uname.lower() == self.ctx.current_user.lower())
             pwd_btn.setEnabled(is_admin or is_self)
             pwd_btn.clicked.connect(lambda _=False, name=uname: self._on_change_password(name))
@@ -401,6 +429,7 @@ class SecurityPage(QWidget):
 
             del_btn = QPushButton(t("security.delete_user_btn"))
             del_btn.setProperty("variant", "danger")
+            del_btn.setProperty("compact", "true")
             admin_count = sum(1 for item in users if item.get("role", "admin") == "admin")
             is_last_admin = u.get("role", "admin") == "admin" and admin_count <= 1
             del_btn.setEnabled(is_admin and not is_self and count > 1 and not is_last_admin)
@@ -422,19 +451,26 @@ class SecurityPage(QWidget):
         entries = self._filtered_audit_entries()
         self.audit_table.setRowCount(len(entries))
         for row_idx, item in enumerate(entries):
+            status_val = str(item.get("status", ""))
             vals = [
-                item.get("timestamp", ""),
+                self._format_ts(item.get("timestamp", "")),
                 item.get("username", ""),
                 item.get("server_name", ""),
                 item.get("action", ""),
                 item.get("target", ""),
-                item.get("status", ""),
+                status_val,
                 item.get("details", ""),
             ]
             for col_idx, val in enumerate(vals):
                 cell = QTableWidgetItem(str(val))
                 if col_idx == 5:
                     cell.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    if status_val == "success":
+                        cell.setForeground(QColor("#22c55e"))
+                    elif status_val == "failed":
+                        cell.setForeground(QColor("#ef4444"))
+                    elif status_val == "cancelled":
+                        cell.setForeground(QColor("#f59e0b"))
                 self.audit_table.setItem(row_idx, col_idx, cell)
 
     def _on_add_user(self) -> None:

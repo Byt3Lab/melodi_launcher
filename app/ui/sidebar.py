@@ -133,7 +133,7 @@ class Sidebar(QFrame):
         self.srv_section_lbl.setText(t("nav.active_server"))
         self.nav_section_lbl.setText(t("nav.navigation"))
         for _, (btn, tr_key, _) in self._nav_buttons.items():
-            btn.setText(f"  {t(tr_key)}")
+            btn.setText(f"  {t(tr_key).replace('&', '&&')}")
         self._sync_language_combo()
         self._refresh_user_badge()
         self.refresh_icons()
