@@ -1328,6 +1328,7 @@ class ServicesPage(QWidget):
                         deployed = await mi.deploy_archive(
                             executor, task, zip_path=zip_path, url=url,
                             source_type="url" if url else None, destination_dir=app_dir,
+                            delete_zip=bool(url or executor.name != "Localhost"),
                         )
                     if not deployed or task.is_failed():
                         raise RuntimeError(task.error or t("wizard.err.melodi_failed"))
